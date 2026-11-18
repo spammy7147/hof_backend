@@ -35,7 +35,7 @@ class CaptchaAutoSolveListener(
     private fun solveOrRequestManualInput(event: AutomationCaptchaDetectedEvent) {
         if (!activeChallenges.add(event.challengeId)) return
         try {
-            if (coordinator.solve(event.account.id, event.challengeId) ==
+            if (coordinator.solveDetected(event.account.id, event.challengeId) ==
                 CaptchaAutoSolveOutcome.MANUAL_INPUT_REQUIRED
             ) {
                 notifications.captchaRequired(event.account, event.challengeId)

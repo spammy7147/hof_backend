@@ -29,15 +29,29 @@ class CaptchaAutoSolveCoordinator(
     private val accountLocks = Array(LOCK_STRIPES) { ReentrantLock() }
 
     fun solve(accountId: Long, challengeId: Long): CaptchaAutoSolveOutcome =
+        solveWithManualFallback(accountId, challengeId, allowVigilantePass = true)
+
+    /** 지연된 일반 캡차 사건이 통행증 인증으로 바뀌어도 예약 실행을 우회하지 않는다. */
+    fun solveDetected(accountId: Long, challengeId: Long): CaptchaAutoSolveOutcome =
+        solveWithManualFallback(accountId, challengeId, allowVigilantePass = false)
+
+    private fun solveWithManualFallback(accountId: Long, challengeId: Long, allowVigilantePass: Boolean): CaptchaAutoSolveOutcome =
         accountLock(accountId).withLock {
+            if (!allowVigilantePass && captchaService.isVigilantePassChallenge(accountId, challengeId)) {
+                return@withLock CaptchaAutoSolveOutcome.CANCELLED
+            }
             solveLocked(
                 accountId,
                 challengeId,
-                authorizeSubmission = { hasActiveSessionWithoutSubmissionGate(accountId) },
+                authorizeSubmission = {
+                    hasActiveSessionWithoutSubmissionGate(accountId) &&
+                        (allowVigilantePass || !captchaService.isVigilantePassChallenge(accountId, challengeId))
+                },
                 manualInputRequired = { attemptCount ->
                     captchaService.markManualInputRequired(accountId, challengeId, attemptCount)
                 },
                 propagateInfrastructureFailure = false,
+                allowVigilantePass = allowVigilantePass,
             )
         }
 
@@ -76,6 +90,7 @@ class CaptchaAutoSolveCoordinator(
         authorizeSubmission: () -> Boolean,
         manualInputRequired: (Int) -> Unit,
         propagateInfrastructureFailure: Boolean,
+        allowVigilantePass: Boolean = true,
     ): CaptchaAutoSolveOutcome {
         if (!properties.enabled) return CaptchaAutoSolveOutcome.MANUAL_INPUT_REQUIRED
 
@@ -87,7 +102,7 @@ class CaptchaAutoSolveCoordinator(
         var consecutiveOcrFailureCount = 0
         try {
             while (hofFailureCount < properties.maxAttempts) {
-                challenge = prepareIfRequired(accountId, challenge)
+                challenge = prepareIfRequired(accountId, challenge, allowVigilantePass)
                 if (challenge.status == STATUS_ANSWERED) return CaptchaAutoSolveOutcome.SOLVED
                 if (challenge.id != challengeId) return CaptchaAutoSolveOutcome.NO_PENDING_CHALLENGE
 
@@ -156,6 +171,7 @@ class CaptchaAutoSolveCoordinator(
                 hofFailureCount += 1
             }
         } catch (error: Exception) {
+            if (error is CaptchaSubmissionAuthorizationCancelledException) return CaptchaAutoSolveOutcome.CANCELLED
             if (propagateInfrastructureFailure) throw error
             log.warn(
                 "CAPTCHA automatic solve failed accountId={} challengeId={} errorType={} message={}",
@@ -207,8 +223,9 @@ class CaptchaAutoSolveCoordinator(
     private fun prepareIfRequired(
         accountId: Long,
         challenge: CaptchaChallengeResponse,
+        allowVigilantePass: Boolean,
     ): CaptchaChallengeResponse =
-        if (challenge.status == STATUS_DETECTED) retryCaptcha503 { captchaService.prepareCurrent(accountId) } else challenge
+        if (challenge.status == STATUS_DETECTED) retryCaptcha503 { captchaService.prepareCurrent(accountId, allowVigilantePass) } else challenge
 
     private fun <T> retryCaptcha503(action: () -> T): T {
         while (true) {

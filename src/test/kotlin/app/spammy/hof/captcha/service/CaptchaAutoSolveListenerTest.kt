@@ -18,7 +18,7 @@ class CaptchaAutoSolveListenerTest {
 
     @Test
     fun `notifies the user only when automatic solving requires manual input`() {
-        Mockito.`when`(coordinator.solve(7L, 91L)).thenReturn(CaptchaAutoSolveOutcome.MANUAL_INPUT_REQUIRED)
+        Mockito.`when`(coordinator.solveDetected(7L, 91L)).thenReturn(CaptchaAutoSolveOutcome.MANUAL_INPUT_REQUIRED)
 
         listener.onDetected(event)
 
@@ -27,7 +27,7 @@ class CaptchaAutoSolveListenerTest {
 
     @Test
     fun `does not notify after automatic solving succeeds`() {
-        Mockito.`when`(coordinator.solve(7L, 91L)).thenReturn(CaptchaAutoSolveOutcome.SOLVED)
+        Mockito.`when`(coordinator.solveDetected(7L, 91L)).thenReturn(CaptchaAutoSolveOutcome.SOLVED)
 
         listener.onDetected(event)
 
@@ -36,7 +36,7 @@ class CaptchaAutoSolveListenerTest {
 
     @Test
     fun `does not notify for a stale detection event`() {
-        Mockito.`when`(coordinator.solve(7L, 91L)).thenReturn(CaptchaAutoSolveOutcome.NO_PENDING_CHALLENGE)
+        Mockito.`when`(coordinator.solveDetected(7L, 91L)).thenReturn(CaptchaAutoSolveOutcome.NO_PENDING_CHALLENGE)
 
         listener.onDetected(event)
 

@@ -13,6 +13,8 @@ import app.spammy.hof.automation.outbox.AutomationOutboxPublisher
 import app.spammy.hof.automation.port.AutomationWakeupPort
 import app.spammy.hof.automation.service.*
 import app.spammy.hof.battle.dto.BattlePatternLoadRequest
+import app.spammy.hof.captcha.controller.CaptchaController
+import app.spammy.hof.captcha.dto.SubmitCaptchaAnswerRequest
 import app.spammy.hof.character.entity.CharacterEntity
 import app.spammy.hof.external.client.HofBinaryGateway
 import app.spammy.hof.external.client.HofGateway
@@ -25,10 +27,13 @@ import app.spammy.hof.external.client.HofRequestFactory
 import app.spammy.hof.status.entity.HofStatusSnapshotEntity
 import jakarta.persistence.EntityManager
 import java.time.LocalDate
+import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import kotlin.test.*
 import kotlin.random.Random
 import org.junit.jupiter.api.AfterEach
@@ -67,6 +72,9 @@ class RandomizedPassAuthenticationIntegrationTest {
     @Autowired private lateinit var wakeups: AutomationWakeupPort
     @Autowired private lateinit var transport: AutomationRecoveryIntegrationTest.ConsumerReplayTransport
     @Autowired private lateinit var convergence: ConvergenceStore
+    @Autowired private lateinit var captcha: CaptchaService
+    @Autowired private lateinit var controller: CaptchaController
+    @Autowired private lateinit var automaticListener: CaptchaAutoSolveListener
     @MockitoBean private lateinit var gateway: HofGateway
     @MockitoBean private lateinit var images: HofBinaryGateway
     @MockitoBean private lateinit var recognizer: CaptchaImageRecognizer
@@ -84,6 +92,7 @@ class RandomizedPassAuthenticationIntegrationTest {
 
     @BeforeEach
     fun prepare() {
+        clock.current = Instant.parse("2026-09-04T00:00:00Z")
         transport.delivered.clear()
         Mockito.`when`(random.nextLong(1_800L, 7_201L)).thenReturn(5_400L)
         TransactionTemplate(transactions).executeWithoutResult {
@@ -151,6 +160,95 @@ class RandomizedPassAuthenticationIntegrationTest {
         tasks.forEach { it.get(10, TimeUnit.SECONDS) }
         transport.delivered.forEach { jdbc.update("delete from automation_consumed_events where event_id = ?", it) }
         if (accountId != 0L) jdbc.update("delete from hof_accounts where id = ?", accountId)
+    }
+
+    @Test
+    fun `예약 자동 인식 중 직접 답안이 성공하면 자동 답안을 중복 제출하지 않는다`() {
+        maintenance.observe(accountId, menu(), clock.now().minusSeconds(5_400), clock.now().minusSeconds(5_400))
+        val prepared = controller.prepareCurrent(accountId)
+        val recognizing = CountDownLatch(1)
+        val releaseRecognition = CountDownLatch(1)
+        Mockito.doAnswer {
+            recognizing.countDown()
+            assertTrue(releaseRecognition.await(10, TimeUnit.SECONDS))
+            CaptchaRecognition("1234", "test")
+        }.`when`(recognizer).recognize(Mockito.any(CaptchaImageResponse::class.java) ?: CaptchaImageResponse("image/png", byteArrayOf(1)))
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+            val automatic = worker.submit { renewal.runDue(accountId) }
+            assertTrue(recognizing.await(10, TimeUnit.SECONDS))
+
+            val answered = controller.submitAnswer(accountId, prepared.id, SubmitCaptchaAnswerRequest("1234", prepared.preparationVersion))
+            assertEquals("ANSWERED", answered.status)
+            releaseRecognition.countDown()
+            automatic.get(10, TimeUnit.SECONDS)
+
+            assertEquals(1, requests.count { it.url.contains("menu=police") && it.method == HofHttpMethod.POST })
+            val state = maintenance.get(accountId)
+            assertEquals(clock.now().plusSeconds(5_400), state.nextAuthenticationAt)
+            assertEquals(state.nextAuthenticationAt, state.nextRefreshAt)
+            assertFalse(maintenance.findDueAccountIds(clock.now()).contains(accountId))
+            val before = requests.size
+            CaptchaPassMaintenanceScheduler(maintenance, renewal, clock, SyncTaskExecutor()).runDue()
+            assertEquals(before, requests.size)
+        } finally {
+            releaseRecognition.countDown()
+            worker.shutdownNow()
+            worker.awaitTermination(10, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun `이미 대기열에 들어온 자동 감지 사건도 현재 통행증의 예약을 우회하지 않는다`() {
+        maintenance.observe(accountId, menu(), clock.now(), clock.now())
+        val account = TransactionTemplate(transactions).execute { entityManager.find(HofAccountEntity::class.java, accountId) }!!
+        val challenge = assertNotNull(captcha.detectAndRecord(account, menu(), "https://hof.zerosic.com/index.php"))
+
+        automaticListener.onDetected(AutomationCaptchaDetectedEvent(account, challenge.id))
+        tasks.forEach { it.get(10, TimeUnit.SECONDS) }
+
+        assertTrue(requests.isEmpty(), "현재 자경단 통행증인 자동 사건은 준비·인식·제출을 시작하지 않는다.")
+        Mockito.verifyNoInteractions(recognizer, images)
+    }
+
+    @Test
+    fun `인증 필요를 완전히 관측했다면 기존 challenge 없이도 직접 인증을 준비할 수 있다`() {
+        maintenance.observe(accountId, menu(), clock.now(), clock.now())
+        val original = assertNotNull(maintenance.get(accountId).nextAuthenticationAt)
+        assertNull(captcha.findCurrent(accountId))
+        assertTrue(requests.isEmpty())
+
+        clock.current = clock.now().plusSeconds(300)
+        val prepared = controller.prepareCurrent(accountId)
+        val answered = controller.submitAnswer(accountId, prepared.id, SubmitCaptchaAnswerRequest("1234", prepared.preparationVersion))
+
+        assertEquals("ANSWERED", answered.status)
+        assertEquals(1, requests.count { it.url.contains("menu=police") && it.method == HofHttpMethod.POST })
+        assertTrue(assertNotNull(maintenance.get(accountId).nextAuthenticationAt) > original)
+    }
+
+    @Test
+    fun `예약 전 직접 인증은 즉시 허용하고 성공한 시각부터 기존 예약을 교체한다`() {
+        maintenance.observe(accountId, menu(), clock.now(), clock.now())
+        val original = assertNotNull(maintenance.get(accountId).nextAuthenticationAt)
+        val account = TransactionTemplate(transactions).execute { entityManager.find(HofAccountEntity::class.java, accountId) }!!
+        val detected = assertNotNull(captcha.detectAndRecord(account, menu(), "https://hof.zerosic.com/index.php"))
+        assertEquals(detected.id, captcha.findCurrent(accountId)?.id)
+        assertTrue(requests.isEmpty())
+
+        clock.current = clock.now().plusSeconds(300)
+        val prepared = controller.prepareCurrent(accountId)
+        val answered = controller.submitAnswer(accountId, prepared.id, SubmitCaptchaAnswerRequest("1234", prepared.preparationVersion))
+
+        assertEquals("ANSWERED", answered.status)
+        assertEquals(1, requests.count { it.url.contains("menu=police") && it.method == HofHttpMethod.POST })
+        assertEquals(clock.now().plusSeconds(5_400), maintenance.get(accountId).nextAuthenticationAt)
+        assertTrue(assertNotNull(maintenance.get(accountId).nextAuthenticationAt) > original)
+        assertNull(maintenance.get(accountId).manualChallengeId)
+
+        clock.current = original
+        CaptchaPassMaintenanceScheduler(maintenance, renewal, clock, SyncTaskExecutor()).runDue()
+        assertEquals(1, requests.count { it.url.contains("menu=police") && it.method == HofHttpMethod.POST })
     }
 
     @Test

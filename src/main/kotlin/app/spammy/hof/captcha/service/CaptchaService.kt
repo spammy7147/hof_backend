@@ -19,6 +19,8 @@ import app.spammy.hof.common.error.ApiException
 import app.spammy.hof.common.error.ErrorCode
 import app.spammy.hof.common.time.TimeProvider
 import app.spammy.hof.external.client.AccountHofGateway
+import app.spammy.hof.external.client.HofRequestFactory
+import app.spammy.hof.captcha.entity.CaptchaPassMaintenanceEntity
 import app.spammy.hof.external.client.isHofControlSignal
 import app.spammy.hof.external.client.rethrowIfHofControlSignal
 import app.spammy.hof.external.model.HofHttpMethod
@@ -56,6 +58,8 @@ class CaptchaService(
     private val automationHook: CaptchaAutomationHook? = null,
     private val feedbackCollector: CaptchaFeedbackCollector? = null,
     private val mutationFence: AccountHofMutationFence = AccountHofMutationFence(),
+    private val passMaintenance: CaptchaPassMaintenanceService? = null,
+    private val requestFactory: HofRequestFactory = HofRequestFactory(),
 ) {
     /**
      * HOF 응답 HTML에서 캡차/자경단 통행증 신호만 찾아 detected challenge로 저장한다.
@@ -161,11 +165,29 @@ class CaptchaService(
     }
 
     @Transactional
-    fun prepareCurrent(accountId: Long): CaptchaChallengeResponse {
+    fun prepareCurrent(accountId: Long, allowVigilantePass: Boolean = true): CaptchaChallengeResponse {
         val account = captchaQueryRepository.findAccountByIdForUpdate(accountId)
             ?: throw ApiException(ErrorCode.RESOURCE_NOT_FOUND, "HOF 계정을 찾지 못했습니다.")
         val challenge = captchaQueryRepository.findLatestActiveByAccountId(accountId)
-            ?: throw ApiException(ErrorCode.RESOURCE_NOT_FOUND, "대기 중인 캡차가 없습니다.")
+            ?: if (passMaintenance?.get(accountId)?.passState == CaptchaPassMaintenanceEntity.PASS_REQUIRED) {
+                // 자동 관측은 form을 만들지 않는다. 이 직접 준비 요청에서만 최초 challenge를 만든다.
+                captchaChallengeRepository.save(CaptchaChallengeEntity(
+                    account = account,
+                    status = STATUS_DETECTED,
+                    prompt = VIGILANTE_PASS_PROMPT,
+                    challengeKind = KIND_VIGILANTE_PASS,
+                    imageUrl = null,
+                    sourceUrl = requestFactory.home().url,
+                    answer = null,
+                    createdAt = timeProvider.now(),
+                    answeredAt = null,
+                ))
+            } else {
+                throw ApiException(ErrorCode.RESOURCE_NOT_FOUND, "대기 중인 캡차가 없습니다.")
+            }
+        if (!allowVigilantePass && challenge.challengeKind == KIND_VIGILANTE_PASS) {
+            throw CaptchaSubmissionAuthorizationCancelledException()
+        }
         val storedCookies = cookieQueryRepository.findByAccountId(accountId)
         if (storedCookies.isEmpty()) {
             throw ApiException(ErrorCode.HOF_SESSION_EXPIRED, "저장된 HOF 로그인 쿠키가 없습니다.")
@@ -296,6 +318,10 @@ class CaptchaService(
 
         return challenge.toResponse()
     }
+
+    @Transactional(readOnly = true)
+    fun isVigilantePassChallenge(accountId: Long, challengeId: Long): Boolean =
+        captchaQueryRepository.findOwnedByAccountIdAndId(accountId, challengeId)?.challengeKind == KIND_VIGILANTE_PASS
 
     /** 다른 HOF 화면에서 유효 통행증을 확인하면 남아 있던 통행증 challenge와 전투 관문도 함께 닫는다. */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
