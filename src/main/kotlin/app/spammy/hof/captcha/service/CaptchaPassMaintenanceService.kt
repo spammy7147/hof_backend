@@ -12,6 +12,7 @@ import app.spammy.hof.common.time.TimeProvider
 import java.time.Duration
 import java.time.Instant
 import java.util.UUID
+import kotlin.random.Random
 import org.jsoup.Jsoup
 import org.springframework.context.ApplicationEventPublisher
 import org.springframework.stereotype.Service
@@ -27,6 +28,7 @@ class CaptchaPassMaintenanceService(
     private val parser: CaptchaChallengeParser,
     private val timeProvider: TimeProvider,
     private val events: ApplicationEventPublisher,
+    private val random: Random = Random.Default,
 ) {
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     fun observe(
@@ -48,6 +50,7 @@ class CaptchaPassMaintenanceService(
             account = account,
             updatedAt = responseObservedAt,
         )
+        if (state.nextAuthenticationAt == null) scheduleAuthentication(state, responseObservedAt)
         state.observedAt = requestStartedAt
         state.updatedAt = responseObservedAt
         if (observed.required) {
@@ -59,7 +62,7 @@ class CaptchaPassMaintenanceService(
                 !state.authSuspended &&
                 state.lastResult !in PARKED_RESULTS
             ) {
-                state.nextRefreshAt = responseObservedAt
+                state.nextRefreshAt = state.nextAuthenticationAt
             }
         } else {
             val remaining = requireNotNull(observed.remainingSeconds)
@@ -67,7 +70,9 @@ class CaptchaPassMaintenanceService(
             state.passState = CaptchaPassMaintenanceEntity.PASS_VALID
             state.remainingSeconds = remaining
             state.validUntil = validUntil
-            if (state.enabled && !state.authSuspended) state.nextRefreshAt = validUntil.plusSeconds(1)
+            if (state.enabled && !state.authSuspended) {
+                state.nextRefreshAt = maxOf(requireNotNull(state.nextAuthenticationAt), validUntil.plusSeconds(1))
+            }
             state.retryCount = 0
             state.lastResult = if (state.lastAttemptAt == null) state.lastResult else RESULT_VALID_CONFIRMED
             state.manualChallengeId = null
@@ -98,6 +103,30 @@ class CaptchaPassMaintenanceService(
                 lifecycleState = CaptchaPassMaintenanceLifecycleState.UNKNOWN,
                 userActionRequired = false,
             )
+    }
+
+    /** 답안 commit과 함께 예약을 보존해 후속 callback 유실에도 다음 회차를 복구한다. */
+    @Transactional
+    fun recordAuthenticationSuccess(accountId: Long, challengeId: Long, answeredAt: Instant) {
+        val account = accounts.findByIdForUpdate(accountId) ?: return
+        val state = queries.findByAccountId(accountId) ?: CaptchaPassMaintenanceEntity(
+            account = account,
+            updatedAt = answeredAt,
+        )
+        if (state.lastAnsweredChallengeId?.let { it >= challengeId } == true) return
+        scheduleAuthentication(state, answeredAt)
+        state.lastAnsweredChallengeId = challengeId
+        // 이전 필요 표식이나 카운트다운은 새 답안의 사후 상태가 아니다.
+        state.passState = CaptchaPassMaintenanceEntity.PASS_UNKNOWN
+        state.remainingSeconds = null
+        state.validUntil = null
+        state.retryCount = 0
+        state.lastResult = RESULT_RENEWED
+        state.manualChallengeId = null
+        state.notificationKey = null
+        state.nextRefreshAt = answeredAt.takeIf { state.enabled && !state.authSuspended }
+        state.updatedAt = timeProvider.now()
+        commands.save(state)
     }
 
     @Transactional
@@ -157,10 +186,24 @@ class CaptchaPassMaintenanceService(
         withLease(accountId, token) { state, now ->
             state.retryCount = 0
             state.lastResult = if (renewed) RESULT_RENEWED else RESULT_VALID_CONFIRMED
-            state.nextRefreshAt = state.validUntil?.plusSeconds(1)
-                ?.takeIf { state.enabled && !state.authSuspended }
+            state.nextRefreshAt = authenticationCheckAt(state)
             clearLease(state, now)
         }
+    }
+
+    /** 첫 상태 확인이나 직접 인증과 경합해도 예정 시각 전에 자동 준비를 시작하지 않는다. */
+    @Transactional
+    fun deferUntilScheduled(accountId: Long, token: String): Boolean {
+        var deferred = false
+        withLease(accountId, token) { state, now ->
+            if (state.nextAuthenticationAt == null) scheduleAuthentication(state, now)
+            if (requireNotNull(state.nextAuthenticationAt).isAfter(now)) {
+                state.nextRefreshAt = authenticationCheckAt(state)
+                clearLease(state, now)
+                deferred = true
+            }
+        }
+        return deferred
     }
 
     @Transactional
@@ -234,7 +277,8 @@ class CaptchaPassMaintenanceService(
                 it.leaseToken == token &&
                     it.runPhase in setOf(RUN_PREPARING, RUN_RECOGNIZING, RUN_SUBMITTING) &&
                     it.enabled &&
-                    !it.authSuspended
+                    !it.authSuspended &&
+                    it.nextAuthenticationAt?.isAfter(timeProvider.now()) != true
             }
             ?: return false
         if (state.runPhase in setOf(RUN_PREPARING, RUN_RECOGNIZING)) {
@@ -268,7 +312,7 @@ class CaptchaPassMaintenanceService(
     @Transactional
     fun finishCancelled(accountId: Long, token: String) {
         withLease(accountId, token) { state, now ->
-            state.nextRefreshAt = null
+            state.nextRefreshAt = authenticationCheckAt(state)
             when {
                 state.authSuspended && state.lastResult != RESULT_MANUAL_REQUIRED ->
                     state.lastResult = RESULT_AUTH_SUSPENDED
@@ -360,6 +404,17 @@ class CaptchaPassMaintenanceService(
         state.leaseUntil = null
         state.runPhase = null
         state.updatedAt = now
+    }
+
+    private fun scheduleAuthentication(state: CaptchaPassMaintenanceEntity, basisAt: Instant) {
+        state.authenticationBasisAt = basisAt
+        state.nextAuthenticationAt = basisAt.plusSeconds(random.nextLong(1_800L, 7_201L))
+    }
+
+    private fun authenticationCheckAt(state: CaptchaPassMaintenanceEntity): Instant? {
+        if (!state.enabled || state.authSuspended) return null
+        val planned = state.nextAuthenticationAt ?: return null
+        return maxOf(planned, state.validUntil?.plusSeconds(1) ?: planned)
     }
 
     private fun bootstrapJitterSeconds(accountId: Long): Long =

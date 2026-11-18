@@ -3,19 +3,12 @@ package app.spammy.hof.captcha.service
 import app.spammy.hof.account.entity.HofAccountEntity
 import app.spammy.hof.account.repository.AccountQueryRepository
 import app.spammy.hof.account.repository.HofAccountRepository
-import app.spammy.hof.account.service.HofAccountService
-import app.spammy.hof.account.service.HofSessionRecoveryService
 import app.spammy.hof.captcha.repository.CaptchaPassMaintenanceQueryRepository
 import app.spammy.hof.captcha.repository.CaptchaChallengeRepository
 import app.spammy.hof.captcha.entity.CaptchaChallengeEntity
-import app.spammy.hof.captcha.config.CaptchaAutoSolveProperties
-import app.spammy.hof.captcha.dto.CaptchaChallengeResponse
 import app.spammy.hof.captcha.dto.CaptchaPassMaintenanceLastResult
 import app.spammy.hof.common.persistence.QueryDslConfig
 import app.spammy.hof.common.time.TimeProvider
-import app.spammy.hof.external.client.HofRequestFactory
-import app.spammy.hof.external.model.HofRequestOrigin
-import app.spammy.hof.status.service.HofStatusService
 import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -27,12 +20,10 @@ import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest
 import org.springframework.context.annotation.Import
 import org.springframework.boot.test.context.TestConfiguration
 import org.springframework.context.annotation.Bean
-import org.springframework.core.task.SyncTaskExecutor
 import org.springframework.test.context.ActiveProfiles
 import org.springframework.transaction.annotation.Propagation
 import org.springframework.transaction.annotation.Transactional
 import org.junit.jupiter.api.BeforeEach
-import org.mockito.Mockito
 
 @DataJpaTest
 @ActiveProfiles("test")
@@ -78,125 +69,44 @@ class CaptchaPassMaintenanceServiceTest {
     }
 
     @Test
-    fun `due maintenance renews an expired pass and the scheduler consumes its next renewal`() {
-        val account = account("pass-full-tracer")
-        val status = Mockito.mock(HofStatusService::class.java)
-        val refresher = CaptchaPassStatusRefresher(
-            HofSessionRecoveryService(Mockito.mock(HofAccountService::class.java)),
-            status,
-            service,
-            clock,
-        )
-        val captcha = Mockito.mock(CaptchaService::class.java)
-        val solver = Mockito.mock(CaptchaAutoSolveCoordinator::class.java)
-        val terminal = Mockito.mock(CaptchaPassTerminalService::class.java)
-        val challenge = CaptchaChallengeResponse(
-            id = 91L,
-            accountId = account.id,
-            status = "DETECTED",
-            prompt = CaptchaChallengeParser.VIGILANTE_PASS_PROMPT,
-            imageUrl = null,
-            sourceUrl = HofRequestFactory().home().url,
-            preparationVersion = 0,
-            createdAt = RESPONSE_OBSERVED_AT.toString(),
-            answeredAt = null,
-        )
-        service.setEnabled(account.id, true)
+    fun `첫 완전 관측은 랜덤 인증을 예약하고 필요 표식도 기존 예약을 앞당기지 않는다`() {
+        val account = account("pass-random-schedule")
+        val firstObservedAt = clock.now()
         service.observe(
             account.id,
-            "<div id='menu'>0:00:01</div>",
-            REQUEST_STARTED_AT.minusSeconds(2),
-            RESPONSE_OBSERVED_AT.minusSeconds(2),
+            "<div id='menu'>0:01:00</div>",
+            firstObservedAt,
+            firstObservedAt,
         )
-        Mockito.doAnswer {
-            val startedAt = clock.now()
-            clock.current = startedAt.plusSeconds(2)
-            service.observe(
-                account.id,
-                "<div id='menu'><font color='red'>자경단</font></div>",
-                startedAt,
-                clock.now(),
-            )
-            null
-        }.`when`(status).fetch(account.id, HofRequestOrigin.AUTOMATION)
-        Mockito.`when`(
-            captcha.detectAndRecord(
-                anyAccount(account),
-                Mockito.eq(CaptchaPassRenewalCoordinator.REQUIRED_PASS_HTML) ?: CaptchaPassRenewalCoordinator.REQUIRED_PASS_HTML,
-                Mockito.eq(HofRequestFactory().home().url) ?: HofRequestFactory().home().url,
-                Mockito.eq(false),
-            ),
-        ).thenReturn(challenge)
-        Mockito.doAnswer { invocation ->
-            val authorize = invocation.getArgument<() -> Boolean>(2)
-            assertTrue(authorize())
-            clock.current = clock.now().plusSeconds(1)
-            service.observe(
-                account.id,
-                "<div id='menu'>Top | 0:30:00 | 전투</div>",
-                clock.now(),
-                clock.now(),
-            )
-            CaptchaAutoSolveOutcome.SOLVED
-        }.`when`(solver).solve(
-            Mockito.eq(account.id),
-            Mockito.eq(challenge.id),
-            anyAuthorization(),
-            anyManualHandoff(),
-        )
-        val coordinator = CaptchaPassRenewalCoordinator(
-            maintenance = service,
-            refresher = refresher,
-            accounts = accountQueries,
-            captcha = captcha,
-            solver = solver,
-            autoSolveProperties = CaptchaAutoSolveProperties(
-                enabled = true,
-                baseUrl = "https://ocr.example.com",
-                token = "x".repeat(32),
-            ),
-            requestFactory = HofRequestFactory(),
-            terminal = terminal,
+        val scheduledAt = kotlin.test.assertNotNull(service.get(account.id).nextRefreshAt)
+        assertTrue(scheduledAt >= firstObservedAt.plusSeconds(1_800))
+        assertTrue(scheduledAt <= firstObservedAt.plusSeconds(7_200))
+
+        clock.current = firstObservedAt.plusSeconds(70)
+        service.observe(
+            account.id,
+            "<div id='menu'><font color='red'>자경단</font></div>",
+            clock.now(),
+            clock.now(),
         )
 
-        coordinator.runDue(account.id)
-
-        val completed = service.get(account.id)
-        assertEquals("VALID", completed.passState)
-        assertEquals(CaptchaPassMaintenanceLastResult.RENEWED, completed.lastResult)
-        assertEquals(RESPONSE_OBSERVED_AT.plusSeconds(1_803), completed.validUntil)
-        assertEquals(RESPONSE_OBSERVED_AT.plusSeconds(1_804), completed.nextRefreshAt)
-        Mockito.verify(status).fetch(account.id, HofRequestOrigin.AUTOMATION)
-        Mockito.verify(solver).solve(
-            Mockito.eq(account.id),
-            Mockito.eq(challenge.id),
-            anyAuthorization(),
-            anyManualHandoff(),
-        )
-
-        val scheduler = CaptchaPassMaintenanceScheduler(service, coordinator, clock, SyncTaskExecutor())
-        val nextRefreshAt = kotlin.test.assertNotNull(completed.nextRefreshAt)
-        clock.current = nextRefreshAt.minusSeconds(1)
-        scheduler.runDue()
-        Mockito.verify(status).fetch(account.id, HofRequestOrigin.AUTOMATION)
-
-        clock.current = nextRefreshAt
-        scheduler.runDue()
-
-        val renewedAgain = service.get(account.id)
-        assertEquals("VALID", renewedAgain.passState)
-        assertEquals(CaptchaPassMaintenanceLastResult.RENEWED, renewedAgain.lastResult)
-        assertEquals(nextRefreshAt.plusSeconds(3), renewedAgain.observedAt)
-        assertEquals(nextRefreshAt.plusSeconds(1_803), renewedAgain.validUntil)
-        assertEquals(nextRefreshAt.plusSeconds(1_804), renewedAgain.nextRefreshAt)
+        assertEquals(scheduledAt, service.get(account.id).nextRefreshAt)
         assertFalse(service.findDueAccountIds(clock.now()).contains(account.id))
-        Mockito.verify(status, Mockito.times(2)).fetch(account.id, HofRequestOrigin.AUTOMATION)
-        Mockito.verify(solver, Mockito.times(2)).solve(
-            Mockito.eq(account.id),
-            Mockito.eq(challenge.id),
-            anyAuthorization(),
-            anyManualHandoff(),
-        )
+    }
+
+    @Test
+    fun `인증 성공은 성공 시각부터 다음 예약을 만들고 같은 완료 사건은 재추첨하지 않는다`() {
+        val account = account("pass-answer-once")
+        val answeredAt = clock.now()
+
+        service.recordAuthenticationSuccess(account.id, 91L, answeredAt)
+
+        val next = kotlin.test.assertNotNull(service.get(account.id).nextAuthenticationAt)
+        assertTrue(next >= answeredAt.plusSeconds(1_800))
+        assertTrue(next <= answeredAt.plusSeconds(7_200))
+        clock.current = answeredAt.plusSeconds(120)
+        service.recordAuthenticationSuccess(account.id, 91L, clock.now())
+        assertEquals(next, service.get(account.id).nextAuthenticationAt)
     }
 
     @Test
@@ -441,13 +351,6 @@ class CaptchaPassMaintenanceServiceTest {
     private fun account(loginId: String): HofAccountEntity = accounts.save(
         HofAccountEntity(loginId = loginId, encryptedPassword = "encrypted", createdAt = REQUEST_STARTED_AT),
     )
-
-    private fun anyAuthorization(): () -> Boolean = Mockito.any() ?: { false }
-
-    private fun anyManualHandoff(): (Int) -> Unit = Mockito.any() ?: {}
-
-    private fun anyAccount(fallback: HofAccountEntity): HofAccountEntity =
-        Mockito.any(HofAccountEntity::class.java) ?: fallback
 
     private companion object {
         val REQUEST_STARTED_AT: Instant = Instant.parse("2026-08-26T10:00:00Z")

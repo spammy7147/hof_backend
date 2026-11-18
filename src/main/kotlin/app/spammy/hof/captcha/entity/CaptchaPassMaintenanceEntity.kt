@@ -43,6 +43,17 @@ class CaptchaPassMaintenanceEntity(
     @Column(name = "observed_at")
     var observedAt: Instant? = null,
 
+    /** 실제 인증 성공 또는 성공 시각을 모르는 첫 완전 관측의 예약 기준이다. */
+    @Column(name = "authentication_basis_at")
+    var authenticationBasisAt: Instant? = null,
+
+    @Column(name = "next_authentication_at")
+    var nextAuthenticationAt: Instant? = null,
+
+    /** 같은 답안 완료 사건이 다음 랜덤 예약을 반복 생성하지 않게 한다. */
+    @Column(name = "last_answered_challenge_id")
+    var lastAnsweredChallengeId: Long? = null,
+
     @Column(name = "next_refresh_at")
     var nextRefreshAt: Instant? = null,
 

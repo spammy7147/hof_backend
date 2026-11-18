@@ -379,6 +379,9 @@ class CaptchaServicePersistenceTest {
         )
 
         passMaintenance.setEnabled(account.id, true)
+        // 이미 도달한 랜덤 예약과 전투 감지의 경합을 확인한다.
+        passMaintenance.observe(account.id, CaptchaPassRenewalCoordinator.REQUIRED_PASS_HTML,
+            NOW.minusSeconds(7_201), NOW.minusSeconds(7_201))
         val detectionStart = CyclicBarrier(2)
         val battleFinished = CountDownLatch(1)
         val preparedVersion = AtomicInteger()

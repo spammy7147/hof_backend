@@ -69,6 +69,7 @@ class CaptchaPassRenewalCoordinator(
                 current.lastResult == CaptchaPassMaintenanceLastResult.MANUAL_REQUIRED &&
                     current.manualChallengeId != null ->
                     maintenance.finishManualRequired(accountId, claim.token, current.manualChallengeId)
+                maintenance.deferUntilScheduled(accountId, claim.token) -> Unit
                 !autoSolveProperties.enabled ->
                     maintenance.finishOcrConfigurationRequired(accountId, claim.token)
                 else -> renewRequiredPass(accountId, claim, onChallenge)

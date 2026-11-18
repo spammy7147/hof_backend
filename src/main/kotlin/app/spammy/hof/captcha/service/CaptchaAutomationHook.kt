@@ -17,11 +17,13 @@ class CaptchaAutomationHook(
     private val typedCaptchaResumeService: TypedCaptchaAutomationResumeService,
     private val eventPublisher: ApplicationEventPublisher,
     private val passCompletion: CaptchaPassCompletionService,
+    private val passMaintenance: CaptchaPassMaintenanceService,
 ) {
     private val log = LoggerFactory.getLogger(javaClass)
 
-    /** typed 자동화 실행 중 발생한 캡차만 commit 뒤 자동 인식 작업에 연결한다. */
+    /** 통행증은 예약 실행이 소유하며, 나머지 캡차만 기존 즉시 해결에 연결한다. */
     fun detected(challenge: CaptchaChallengeEntity) {
+        if (challenge.challengeKind == KIND_VIGILANTE_PASS) return
         if (typedRuntimeService.isRunning(challenge.account.id)) {
             afterCommit {
                 eventPublisher.publishEvent(AutomationCaptchaDetectedEvent(challenge.account, challenge.id))
@@ -31,6 +33,13 @@ class CaptchaAutomationHook(
 
     /** 캡차 답변 commit 뒤 typed 자동화가 최신 설정으로 재개할 수 있게 전달한다. */
     fun answered(challenge: CaptchaChallengeEntity, confirmPass: Boolean = true) {
+        if (challenge.challengeKind == KIND_VIGILANTE_PASS && challenge.answer != null) {
+            passMaintenance.recordAuthenticationSuccess(
+                challenge.account.id,
+                challenge.id,
+                requireNotNull(challenge.answeredAt),
+            )
+        }
         challenge.automationResumePending = true
         afterCommit {
             deliverTypedResumeSafely(challenge.account.id)

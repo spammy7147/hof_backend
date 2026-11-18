@@ -16,11 +16,13 @@ class CaptchaAutomationHookTest {
     private val typedResume = Mockito.mock(TypedCaptchaAutomationResumeService::class.java)
     private val eventPublisher = Mockito.mock(ApplicationEventPublisher::class.java)
     private val passCompletion = Mockito.mock(CaptchaPassCompletionService::class.java)
+    private val passMaintenance = Mockito.mock(CaptchaPassMaintenanceService::class.java)
     private val hook = CaptchaAutomationHook(
         typedRuntime,
         typedResume,
         eventPublisher,
         passCompletion,
+        passMaintenance,
     )
 
     @Test

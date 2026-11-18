@@ -42,6 +42,7 @@ data class CaptchaPassMaintenanceResponse(
     val manualChallengeId: Long?,
     val lifecycleState: CaptchaPassMaintenanceLifecycleState,
     val userActionRequired: Boolean,
+    val nextAuthenticationAt: Instant? = null,
 ) {
     companion object {
         fun from(entity: CaptchaPassMaintenanceEntity): CaptchaPassMaintenanceResponse =
@@ -58,6 +59,7 @@ data class CaptchaPassMaintenanceResponse(
                 manualChallengeId = entity.manualChallengeId,
                 lifecycleState = entity.lifecycleState(),
                 userActionRequired = entity.lastResult in USER_ACTION_RESULTS,
+                nextAuthenticationAt = entity.nextAuthenticationAt,
             )
 
         private fun CaptchaPassMaintenanceEntity.lifecycleState(): CaptchaPassMaintenanceLifecycleState = when {
