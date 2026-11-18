@@ -150,10 +150,8 @@ class CaptchaPassMaintenanceService(
         state.enabled = enabled
         state.updatedAt = now
         if (enabled) {
-            state.nextRefreshAt = now
-            if (state.lastResult == RESULT_DISABLED) state.lastResult = null
+            resumeCheck(state, now)
         } else {
-            state.nextRefreshAt = null
             if (state.runPhase !in setOf(RUN_SUBMITTING, RUN_RECONCILING)) clearLease(state, now)
             if (state.lastResult != RESULT_MANUAL_REQUIRED) state.lastResult = RESULT_DISABLED
         }
@@ -247,7 +245,7 @@ class CaptchaPassMaintenanceService(
             val delay = RETRY_DELAYS_SECONDS.getOrElse(state.retryCount) { RETRY_DELAYS_SECONDS.last() }
             state.retryCount += 1
             state.lastResult = RESULT_RETRY_SCHEDULED
-            state.nextRefreshAt = now.plusSeconds(delay).takeIf { state.enabled && !state.authSuspended }
+            state.nextRefreshAt = now.plusSeconds(delay)
             state.notificationKey = reason.take(100)
             clearLease(state, now)
         }
@@ -336,7 +334,6 @@ class CaptchaPassMaintenanceService(
     fun finishSuspended(accountId: Long, token: String) {
         withLease(accountId, token) { state, now ->
             if (state.lastResult != RESULT_MANUAL_REQUIRED) state.lastResult = RESULT_AUTH_SUSPENDED
-            state.nextRefreshAt = null
             clearLease(state, now)
         }
     }
@@ -350,7 +347,6 @@ class CaptchaPassMaintenanceService(
             updatedAt = now,
         )
         state.authSuspended = true
-        state.nextRefreshAt = null
         if (state.lastResult != RESULT_MANUAL_REQUIRED) state.lastResult = RESULT_AUTH_SUSPENDED
         if (state.runPhase !in setOf(RUN_SUBMITTING, RUN_RECONCILING)) clearLease(state, now)
         state.updatedAt = now
@@ -367,7 +363,7 @@ class CaptchaPassMaintenanceService(
         )
         state.authSuspended = false
         if (state.enabled && state.runPhase == null) {
-            state.nextRefreshAt = now
+            resumeCheck(state, now)
         }
         if (state.lastResult == RESULT_AUTH_SUSPENDED) state.lastResult = null
         state.updatedAt = now
@@ -388,7 +384,6 @@ class CaptchaPassMaintenanceService(
         state.lastResult = RESULT_RETRY_SCHEDULED
         state.notificationKey = reason.take(100)
         state.nextRefreshAt = now.plusSeconds(RETRY_DELAYS_SECONDS.first())
-            .takeIf { state.enabled && !state.authSuspended }
         // A common answer-completion hook can run while proactive renewal still owns the lease.
         // Its fresh GET is authoritative, so hand the run back to the scheduler instead of
         // letting the coordinator apply a second retry decision to the same failure.
@@ -418,6 +413,17 @@ class CaptchaPassMaintenanceService(
     private fun scheduleAuthentication(state: CaptchaPassMaintenanceEntity, basisAt: Instant) {
         state.authenticationBasisAt = basisAt
         state.nextAuthenticationAt = basisAt.plusSeconds(random.nextLong(1_800L, 7_201L))
+    }
+
+    /** 중단 중에도 저장한 실패 대기 기한은 유지하고 실제 실행 여부는 enabled/authSuspended로 제한한다. */
+    private fun resumeCheck(state: CaptchaPassMaintenanceEntity, now: Instant) {
+        if (state.retryCount > 0 && state.nextRefreshAt != null) {
+            state.nextRefreshAt = maxOf(now, requireNotNull(state.nextRefreshAt))
+            state.lastResult = RESULT_RETRY_SCHEDULED
+        } else {
+            state.nextRefreshAt = now
+            if (state.lastResult == RESULT_DISABLED) state.lastResult = null
+        }
     }
 
     private fun authenticationCheckAt(state: CaptchaPassMaintenanceEntity): Instant? {

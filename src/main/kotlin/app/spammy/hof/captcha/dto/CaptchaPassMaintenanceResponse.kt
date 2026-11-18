@@ -53,7 +53,7 @@ data class CaptchaPassMaintenanceResponse(
                 remainingSeconds = entity.remainingSeconds,
                 validUntil = entity.validUntil,
                 observedAt = entity.observedAt,
-                nextRefreshAt = entity.nextRefreshAt,
+                nextRefreshAt = entity.nextRefreshAt.takeIf { entity.enabled && !entity.authSuspended },
                 lastAttemptAt = entity.lastAttemptAt,
                 lastResult = entity.lastResult?.let(CaptchaPassMaintenanceLastResult::valueOf),
                 manualChallengeId = entity.manualChallengeId,

@@ -39,6 +39,24 @@ class PassAuthenticationProcessRestartTest {
     @TempDir lateinit var directory: Path
 
     @Test
+    fun `실패 대기 중 JVM 중단과 재로그인도 재확인 시각과 회차를 보존한다`() {
+        assertEquals(71, runProcess("retry-seed"))
+        assertEquals(0, runProcess("retry-future"))
+        val mapper = jacksonObjectMapper()
+        val waiting = mapper.readTree(directory.resolve("retry-future.json").readText())
+        assertEquals("2026-11-18T01:30:00Z", waiting["nextAuthenticationAt"].asString())
+        assertEquals("2026-11-18T01:31:00Z", waiting["nextRefreshAt"].asString())
+        assertEquals(1, waiting["posts"].asInt())
+        assertEquals(0, waiting["draws"].asInt())
+        assertEquals(0, runProcess("retry-due"))
+        val recovered = mapper.readTree(directory.resolve("retry-due.json").readText())
+        assertEquals(2, recovered["posts"].asInt())
+        assertEquals(1, recovered["draws"].asInt())
+        assertEquals("GET:home", recovered["requests"][0].asString())
+        assertEquals("2026-11-18T03:01:00Z", recovered["nextAuthenticationAt"].asString())
+    }
+
+    @Test
     fun `실제 JVM 중단과 재로그인 뒤 미래 예약을 재추첨하거나 인증하지 않는다`() {
         assertEquals(71, runProcess("seed"))
         for (phase in listOf("future", "future-again")) {
@@ -95,6 +113,7 @@ object PassAuthenticationRestartProcess {
     private lateinit var phase: String
     private lateinit var remote: PassRestartHofState
     private var draws = 0
+    private var failHome = false
     private val requests = mutableListOf<String>()
 
     @JvmStatic
@@ -115,7 +134,7 @@ object PassAuthenticationRestartProcess {
             val maintenance = context.getBean(CaptchaPassMaintenanceService::class.java)
             val accounts = context.getBean(AccountQueryRepository::class.java)
             val authentication = context.getBean(AccountAuthenticationLifecycleService::class.java)
-            if (phase == "seed") {
+            if (phase in setOf("seed", "retry-seed")) {
                 val entityManager = context.getBean(EntityManager::class.java)
                 lateinit var account: HofAccountEntity
                 TransactionTemplate(context.getBean(PlatformTransactionManager::class.java)).executeWithoutResult {
@@ -133,6 +152,13 @@ object PassAuthenticationRestartProcess {
                 controller.submitAnswer(account.id, prepared.id, SubmitCaptchaAnswerRequest("1234", prepared.preparationVersion))
                 check(maintenance.get(account.id).nextAuthenticationAt == epoch.plusSeconds(5_400))
                 check(remote.posts == 1)
+                if (phase == "retry-seed") {
+                    clock.current = epoch.plusSeconds(5_400)
+                    failHome = true
+                    CaptchaPassMaintenanceScheduler(maintenance,
+                        context.getBean(CaptchaPassRenewalCoordinator::class.java), clock, SyncTaskExecutor()).runDue()
+                    check(maintenance.get(account.id).nextRefreshAt == epoch.plusSeconds(5_460))
+                }
                 directory.resolve("seed.json").writeText(mapper.writeValueAsString(mapOf("posts" to remote.posts)))
                 Runtime.getRuntime().halt(71)
             }
@@ -153,6 +179,7 @@ object PassAuthenticationRestartProcess {
             }
             directory.resolve("$phase.json").writeText(mapper.writeValueAsString(mapOf(
                 "nextAuthenticationAt" to maintenance.get(account.id).nextAuthenticationAt?.toString(),
+                "nextRefreshAt" to maintenance.get(account.id).nextRefreshAt?.toString(),
                 "posts" to remote.posts, "draws" to draws, "requests" to requests,
             )))
         }
@@ -165,9 +192,12 @@ object PassAuthenticationRestartProcess {
     }
 
     class RestartClock : TimeProvider {
-        override fun now(): Instant = epoch.plusSeconds(when (phase) {
-            "future" -> 600; "future-again" -> 601; "overdue" -> 30_000; "overdue-again" -> 30_001; else -> 0
+        var current: Instant = epoch.plusSeconds(when (phase) {
+            "future" -> 600; "future-again" -> 601; "overdue" -> 30_000; "overdue-again" -> 30_001
+            "retry-future" -> 5_410; "retry-due" -> 5_460
+            else -> 0
         })
+        override fun now(): Instant = current
     }
 
     @TestConfiguration(proxyBeanMethods = false)
@@ -190,6 +220,10 @@ object PassAuthenticationRestartProcess {
             override fun execute(accountId: Long, request: HofRequest, cookies: Map<String, String>): HofHttpResponse {
                 val police = request.url.contains("menu=police")
                 requests += "${request.method}:${if (police) "police" else "home"}"
+                if (!police && failHome) {
+                    failHome = false
+                    throw IllegalStateException("controlled transport failure before restart")
+                }
                 val body = if (police && request.method == HofHttpMethod.POST) {
                     remote.posts++
                     remote.validUntil = clock.now().plusSeconds(1_800).toString()

@@ -43,6 +43,8 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.EnumSource
+import org.junit.jupiter.params.provider.ValueSource
+import app.spammy.hof.auth.service.AccountAuthenticationLifecycleService
 import org.mockito.Mockito
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
@@ -80,6 +82,7 @@ class RandomizedPassAuthenticationIntegrationTest {
     @Autowired private lateinit var controller: CaptchaController
     @Autowired private lateinit var automaticListener: CaptchaAutoSolveListener
     @Autowired private lateinit var statusRefresher: CaptchaPassStatusRefresher
+    @Autowired private lateinit var authentication: AccountAuthenticationLifecycleService
     @MockitoBean private lateinit var gateway: HofGateway
     @MockitoBean private lateinit var images: HofBinaryGateway
     @MockitoBean private lateinit var recognizer: CaptchaImageRecognizer
@@ -95,6 +98,10 @@ class RandomizedPassAuthenticationIntegrationTest {
     private val requests = CopyOnWriteArrayList<HofRequest>()
     private val tasks = CopyOnWriteArrayList<CompletableFuture<Void>>()
     private val characters = listOf("900001", "900002")
+    private var homeFailures = 0
+    private var loseAnswerResponse = false
+    private var failAnswerBeforeApply = false
+    private var preparations = 0
 
     @BeforeEach
     fun prepare() {
@@ -141,13 +148,26 @@ class RandomizedPassAuthenticationIntegrationTest {
         Mockito.doAnswer { invocation ->
             val request = invocation.getArgument<HofRequest>(1)
             requests += request
+            if (!request.url.contains("menu=police") && homeFailures > 0) {
+                homeFailures--
+                throw IllegalStateException("controlled home transport failure")
+            }
             val body = when {
                 request.url.contains("menu=police") && request.method == HofHttpMethod.POST -> {
+                    if (failAnswerBeforeApply) {
+                        failAnswerBeforeApply = false
+                        throw IllegalStateException("controlled answer transport failure before apply")
+                    }
                     passValidUntil = clock.now().plusSeconds(1_800)
+                    if (loseAnswerResponse) {
+                        loseAnswerResponse = false
+                        throw IllegalStateException("controlled response lost after remote commit")
+                    }
                     "통행증이 발급되었습니다."
                 }
                 request.url.contains("menu=police") && passValid -> "통행증이 발급되었습니다."
                 request.url.contains("menu=police") -> """<form action='index.php?menu=police' method='post'>
+                    <input type='hidden' name='nonce' value='${++preparations}'>
                     <img src='captcha.png'><input name='captcha'><input type='submit' value='인증'></form>"""
                 request.url.contains("?char=") -> if (passValid) {
                     app.spammy.hof.character.service.currentPatternForm() + app.spammy.hof.character.service.savedPatternLoadForm(1)
@@ -168,6 +188,128 @@ class RandomizedPassAuthenticationIntegrationTest {
         tasks.forEach { it.get(10, TimeUnit.SECONDS) }
         transport.delivered.forEach { jdbc.update("delete from automation_consumed_events where event_id = ?", it) }
         if (accountId != 0L) jdbc.update("delete from hof_accounts where id = ?", accountId)
+    }
+
+    @Test
+    fun `원격 적용 전 답안 실패도 새 상태와 새 준비 양식으로만 재시도한다`() {
+        maintenance.observe(accountId, menu(), clock.now().minusSeconds(5_400), clock.now().minusSeconds(5_400))
+        failAnswerBeforeApply = true
+        val scheduler = CaptchaPassMaintenanceScheduler(maintenance, renewal, clock, SyncTaskExecutor())
+        scheduler.runDue()
+        assertFalse(passValid)
+        clock.current = assertNotNull(maintenance.get(accountId).nextRefreshAt)
+        val before = requests.size
+        scheduler.runDue()
+        assertFalse(requests[before].url.contains("menu=police"))
+        val answers = requests.filter { it.url.contains("menu=police") && it.method == HofHttpMethod.POST }
+        assertEquals(2, answers.size)
+        assertNotEquals(answers[0].formFields["nonce"], answers[1].formFields["nonce"])
+        assertTrue(passValid)
+        assertEquals(clock.now().plusSeconds(5_400), maintenance.get(accountId).nextAuthenticationAt)
+    }
+
+    @Test
+    fun `통신 실패 재확인은 기존 scheduler에서 1 5 15 15분을 소비하고 성공 전 재추첨하지 않는다`() {
+        maintenance.observe(accountId, menu(), clock.now().minusSeconds(5_400), clock.now().minusSeconds(5_400))
+        val original = maintenance.get(accountId).nextAuthenticationAt
+        homeFailures = 4
+        val scheduler = CaptchaPassMaintenanceScheduler(maintenance, renewal, clock, SyncTaskExecutor())
+        for (delay in listOf(60L, 300L, 900L, 900L)) {
+            scheduler.runDue()
+            val retry = clock.now().plusSeconds(delay)
+            assertEquals(retry, maintenance.get(accountId).nextRefreshAt)
+            assertEquals(original, maintenance.get(accountId).nextAuthenticationAt)
+            assertNull(TransactionTemplate(transactions).execute { convergence.activeBattleGate(accountId) })
+            clock.current = retry.minusSeconds(1)
+            val before = requests.size
+            scheduler.runDue()
+            assertEquals(before, requests.size)
+            clock.current = retry
+        }
+        scheduler.runDue()
+        assertEquals(1, requests.count { it.url.contains("menu=police") && it.method == HofHttpMethod.POST })
+        assertEquals(clock.now().plusSeconds(5_400), maintenance.get(accountId).nextAuthenticationAt)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["LOGIN", "DISABLE"])
+    fun `재로그인과 유지 재허용은 실패 재확인 대기를 앞당기지 않는다`(boundary: String) {
+        maintenance.observe(accountId, menu(), clock.now().minusSeconds(5_400), clock.now().minusSeconds(5_400))
+        val original = maintenance.get(accountId).nextAuthenticationAt
+        homeFailures = 1
+        val scheduler = CaptchaPassMaintenanceScheduler(maintenance, renewal, clock, SyncTaskExecutor())
+        scheduler.runDue()
+        val retry = assertNotNull(maintenance.get(accountId).nextRefreshAt)
+        clock.current = clock.now().plusSeconds(10)
+        if (boundary == "LOGIN") {
+            assertTrue(authentication.suspendIfNoActiveSessions(accountId))
+            authentication.activate(accountId, newLoginFamily = true)
+        } else {
+            maintenance.setEnabled(accountId, false)
+            maintenance.setEnabled(accountId, true)
+        }
+        assertEquals(retry, maintenance.get(accountId).nextRefreshAt)
+        val before = requests.size
+        scheduler.recoverOnStartup()
+        assertEquals(before, requests.size)
+        assertEquals(original, maintenance.get(accountId).nextAuthenticationAt)
+        clock.current = retry
+        scheduler.runDue()
+        assertEquals(1, requests.count { it.url.contains("menu=police") && it.method == HofHttpMethod.POST })
+    }
+
+    @Test
+    fun `답안 응답 유실은 상태 확인부터 복구해 답안을 반복하지 않고 새 판단과 전투를 실행한다`() {
+        maintenance.observe(accountId, menu(), clock.now().minusSeconds(5_400), clock.now().minusSeconds(5_400))
+        wakeups.wake(accountId, "LOST_PASS_ANSWER_TEST")
+        publisher.publishBatch()
+        assertNotNull(TransactionTemplate(transactions).execute { convergence.activeBattleGate(accountId) })
+        val original = maintenance.get(accountId).nextAuthenticationAt
+        loseAnswerResponse = true
+        val scheduler = CaptchaPassMaintenanceScheduler(maintenance, renewal, clock, SyncTaskExecutor())
+        scheduler.runDue()
+        assertEquals(original, maintenance.get(accountId).nextAuthenticationAt)
+        assertEquals(1, requests.count { it.url.contains("menu=police") && it.method == HofHttpMethod.POST })
+        clock.current = assertNotNull(maintenance.get(accountId).nextRefreshAt)
+        val before = requests.size
+        scheduler.runDue()
+        assertFalse(requests[before].url.contains("menu=police"))
+        assertEquals(1, requests.count { it.url.contains("menu=police") && it.method == HofHttpMethod.POST })
+        assertEquals(clock.now().plusSeconds(5_400), maintenance.get(accountId).nextAuthenticationAt)
+        assertNull(TransactionTemplate(transactions).execute { convergence.activeBattleGate(accountId) })
+        publisher.publishBatch()
+        Mockito.verify(decisions, Mockito.atLeast(2)).select(accountId)
+        assertTrue(requests.any { it.method == HofHttpMethod.POST && !it.url.contains("menu=police") && !it.url.contains("?char=") })
+    }
+
+    @Test
+    fun `OCR 소진은 한 수동 대기로 멈추고 직접 해결 뒤 실제 다음 판단을 실행한다`() {
+        maintenance.observe(accountId, menu(), clock.now().minusSeconds(5_400), clock.now().minusSeconds(5_400))
+        wakeups.wake(accountId, "MANUAL_PASS_RECOVERY_TEST")
+        publisher.publishBatch()
+        val original = maintenance.get(accountId).nextAuthenticationAt
+        Mockito.doReturn(null).`when`(recognizer).recognize(Mockito.any(CaptchaImageResponse::class.java) ?: CaptchaImageResponse("image/png", byteArrayOf(1)))
+        val scheduler = CaptchaPassMaintenanceScheduler(maintenance, renewal, clock, SyncTaskExecutor())
+        scheduler.runDue()
+        val parked = maintenance.get(accountId)
+        assertEquals("MANUAL_INPUT_REQUIRED", parked.lifecycleState.name)
+        assertNotNull(parked.manualChallengeId)
+        assertNull(parked.nextRefreshAt)
+        assertEquals(original, parked.nextAuthenticationAt)
+        Mockito.verify(recognizer, Mockito.times(3)).recognize(Mockito.any(CaptchaImageResponse::class.java) ?: CaptchaImageResponse("image/png", byteArrayOf(1)))
+        val before = requests.size
+        clock.current = clock.now().plusSeconds(900)
+        scheduler.runDue()
+        assertEquals(before, requests.size)
+        assertTrue(requests.none { it.url.contains("menu=police") && it.method == HofHttpMethod.POST })
+        val prepared = controller.prepareCurrent(accountId)
+        assertEquals(parked.manualChallengeId, prepared.id)
+        controller.submitAnswer(accountId, prepared.id, SubmitCaptchaAnswerRequest("1234", prepared.preparationVersion))
+        assertNull(TransactionTemplate(transactions).execute { convergence.activeBattleGate(accountId) })
+        publisher.publishBatch()
+        Mockito.verify(decisions, Mockito.atLeast(2)).select(accountId)
+        assertEquals(clock.now().plusSeconds(5_400), maintenance.get(accountId).nextAuthenticationAt)
+        assertTrue(requests.any { it.method == HofHttpMethod.POST && !it.url.contains("menu=police") && !it.url.contains("?char=") })
     }
 
     @Test
