@@ -82,6 +82,18 @@ class CaptchaService(
         html: String,
         sourceUrl: String,
         notifyAutomation: Boolean,
+    ): CaptchaChallengeResponse? = detectAndRecordInternal(account, html, sourceUrl, notifyAutomation, scheduled = false)
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    fun detectScheduledPass(account: HofAccountEntity, html: String, sourceUrl: String): CaptchaChallengeResponse? =
+        detectAndRecordInternal(account, html, sourceUrl, notifyAutomation = false, scheduled = true)
+
+    private fun detectAndRecordInternal(
+        account: HofAccountEntity,
+        html: String,
+        sourceUrl: String,
+        notifyAutomation: Boolean,
+        scheduled: Boolean,
     ): CaptchaChallengeResponse? {
         val document = HofHtmlParser.parse(html, sourceUrl)
         val pageText = document.text().trim()
@@ -100,7 +112,7 @@ class CaptchaService(
             DEFAULT_PROMPT
         }
         val challengeKind = if (prompt == VIGILANTE_PASS_PROMPT) KIND_VIGILANTE_PASS else KIND_CAPTCHA
-        if (!notifyAutomation && challengeKind == KIND_VIGILANTE_PASS) requireScheduledPass(account.id)
+        if (scheduled && challengeKind == KIND_VIGILANTE_PASS) requireScheduledPass(account.id)
         val detectedAt = timeProvider.now()
 
         if (existingChallenge?.challengeKind == KIND_VIGILANTE_PASS && challengeKind == KIND_VIGILANTE_PASS) {

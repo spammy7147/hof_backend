@@ -83,11 +83,10 @@ class CaptchaPassRenewalCoordinatorTest {
         Mockito.`when`(maintenance.beginReconciliation(ACCOUNT_ID, CLAIM.token)).thenReturn(true)
         Mockito.`when`(accounts.findById(ACCOUNT_ID)).thenReturn(account)
         Mockito.`when`(
-            captcha.detectAndRecord(
+            captcha.detectScheduledPass(
                 account,
                 CaptchaPassRenewalCoordinator.REQUIRED_PASS_HTML,
                 HofRequestFactory().home().url,
-                false,
             ),
         ).thenReturn(challenge())
         stubSolve(CaptchaAutoSolveOutcome.SOLVED)
@@ -106,11 +105,10 @@ class CaptchaPassRenewalCoordinatorTest {
         Mockito.`when`(maintenance.beginRecognition(ACCOUNT_ID, CLAIM.token)).thenReturn(true)
         Mockito.`when`(accounts.findById(ACCOUNT_ID)).thenReturn(account)
         Mockito.`when`(
-            captcha.detectAndRecord(
+            captcha.detectScheduledPass(
                 account,
                 CaptchaPassRenewalCoordinator.REQUIRED_PASS_HTML,
                 HofRequestFactory().home().url,
-                false,
             ),
         ).thenReturn(challenge())
         stubSolve(CaptchaAutoSolveOutcome.MANUAL_INPUT_REQUIRED)
@@ -128,11 +126,10 @@ class CaptchaPassRenewalCoordinatorTest {
         Mockito.`when`(maintenance.beginRecognition(ACCOUNT_ID, CLAIM.token)).thenReturn(true)
         Mockito.`when`(accounts.findById(ACCOUNT_ID)).thenReturn(account)
         Mockito.`when`(
-            captcha.detectAndRecord(
+            captcha.detectScheduledPass(
                 account,
                 CaptchaPassRenewalCoordinator.REQUIRED_PASS_HTML,
                 HofRequestFactory().home().url,
-                false,
             ),
         ).thenReturn(challenge())
         Mockito.`when`(maintenance.authorizeSubmission(ACCOUNT_ID, CLAIM.token)).thenReturn(false)
@@ -179,11 +176,10 @@ class CaptchaPassRenewalCoordinatorTest {
         Mockito.`when`(maintenance.beginReconciliation(ACCOUNT_ID, CLAIM.token)).thenReturn(true)
         Mockito.`when`(accounts.findById(ACCOUNT_ID)).thenReturn(account)
         Mockito.`when`(
-            captcha.detectAndRecord(
+            captcha.detectScheduledPass(
                 account,
                 CaptchaPassRenewalCoordinator.REQUIRED_PASS_HTML,
                 HofRequestFactory().home().url,
-                false,
             ),
         ).thenReturn(challenge())
         Mockito.doThrow(ApiException(ErrorCode.HOF_SESSION_EXPIRED, "expired"))
@@ -225,11 +221,10 @@ class CaptchaPassRenewalCoordinatorTest {
         Mockito.`when`(maintenance.beginRecognition(ACCOUNT_ID, CLAIM.token)).thenReturn(true)
         Mockito.`when`(accounts.findById(ACCOUNT_ID)).thenReturn(account)
         Mockito.`when`(
-            captcha.detectAndRecord(
+            captcha.detectScheduledPass(
                 account,
                 CaptchaPassRenewalCoordinator.REQUIRED_PASS_HTML,
                 HofRequestFactory().home().url,
-                false,
             ),
         ).thenReturn(challenge())
         Mockito.doThrow(ApiException(ErrorCode.HOF_REQUEST_FAILED, "ambiguous"))

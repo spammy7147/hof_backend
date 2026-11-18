@@ -207,9 +207,9 @@ class RandomizedPassAuthenticationIntegrationTest {
             invocation.callRealMethod()
         }
         if (boundary == "DETECT") {
-            Mockito.doAnswer(pause).`when`(captcha).detectAndRecord(Mockito.any(HofAccountEntity::class.java)
+            Mockito.doAnswer(pause).`when`(captcha).detectScheduledPass(Mockito.any(HofAccountEntity::class.java)
                 ?: HofAccountEntity(loginId = "matcher", encryptedPassword = "test", createdAt = clock.now()),
-                Mockito.eq(CaptchaPassRenewalCoordinator.REQUIRED_PASS_HTML) ?: "", Mockito.anyString(), Mockito.eq(false))
+                Mockito.eq(CaptchaPassRenewalCoordinator.REQUIRED_PASS_HTML) ?: "", Mockito.anyString())
         } else {
             Mockito.doAnswer(pause).`when`(captcha).prepareScheduledCurrent(accountId)
         }

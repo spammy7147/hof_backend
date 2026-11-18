@@ -90,11 +90,10 @@ class CaptchaPassRenewalCoordinator(
             maintenance.scheduleRetry(accountId, claim.token, "account-not-found")
             return
         }
-        val challenge = captcha.detectAndRecord(
+        val challenge = captcha.detectScheduledPass(
             account = account,
             html = REQUIRED_PASS_HTML,
             sourceUrl = requestFactory.home().url,
-            notifyAutomation = false,
         )
         if (challenge == null) {
             maintenance.scheduleRetry(accountId, claim.token, "challenge-not-detected")
