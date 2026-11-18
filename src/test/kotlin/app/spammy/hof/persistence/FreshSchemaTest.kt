@@ -117,6 +117,7 @@ class FreshSchemaTest {
                 "66" to "add colosseum automation",
                 "67" to "add automation presets",
                 "68" to "version automation presets",
+                "69" to "schedule randomized pass authentication",
             ),
             flyway.info().applied().map { migration -> migration.version.toString() to migration.description },
         )
@@ -193,6 +194,7 @@ class FreshSchemaTest {
                 "V66__add_colosseum_automation.sql",
                 "V67__add_automation_presets.sql",
                 "V68__version_automation_presets.sql",
+                "V69__schedule_randomized_pass_authentication.sql",
                 "V6__learn_shared_battle_cooldowns.sql",
                 "V7__add_automation_wait_reason.sql",
                 "V8__observe_latest_hof_status.sql",

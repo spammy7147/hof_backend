@@ -771,6 +771,8 @@ internal object FreshSchemaContract {
             requiredInteger("retry_count"), optionalVarchar("lease_token", 100), optionalInstant("lease_until"),
             optionalVarchar("run_phase", 20), optionalBigint("manual_challenge_id"),
             optionalVarchar("notification_key", 100), requiredInstant("updated_at"),
+            optionalInstant("authentication_basis_at"), optionalInstant("next_authentication_at"),
+            optionalBigint("last_answered_challenge_id"),
         ),
         table(
             "captcha_form_fields",
