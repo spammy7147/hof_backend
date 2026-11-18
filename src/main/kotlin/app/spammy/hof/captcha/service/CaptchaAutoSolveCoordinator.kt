@@ -4,6 +4,8 @@ import app.spammy.hof.auth.service.AccountExecutionAuthorizationReader
 import app.spammy.hof.auth.service.AccountExecutionSubmissionGate
 import app.spammy.hof.captcha.config.CaptchaAutoSolveProperties
 import app.spammy.hof.captcha.dto.CaptchaChallengeResponse
+import app.spammy.hof.common.error.ApiException
+import app.spammy.hof.common.error.ErrorCode
 import app.spammy.hof.external.client.HofCaptchaRetryException
 import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Service
@@ -24,6 +26,7 @@ class CaptchaAutoSolveCoordinator(
     private val properties: CaptchaAutoSolveProperties,
     private val executionAuthorization: AccountExecutionAuthorizationReader? = null,
     private val submissionGate: AccountExecutionSubmissionGate? = null,
+    private val passMaintenance: CaptchaPassMaintenanceService? = null,
 ) {
     private val log = LoggerFactory.getLogger(javaClass)
     private val accountLocks = Array(LOCK_STRIPES) { ReentrantLock() }
@@ -81,6 +84,7 @@ class CaptchaAutoSolveCoordinator(
                     captchaService.markManualInputRequired(accountId, challengeId, attemptCount)
                 },
                 propagateInfrastructureFailure = true,
+                scheduled = true,
             )
         }
 
@@ -91,6 +95,7 @@ class CaptchaAutoSolveCoordinator(
         manualInputRequired: (Int) -> Unit,
         propagateInfrastructureFailure: Boolean,
         allowVigilantePass: Boolean = true,
+        scheduled: Boolean = false,
     ): CaptchaAutoSolveOutcome {
         if (!properties.enabled) return CaptchaAutoSolveOutcome.MANUAL_INPUT_REQUIRED
 
@@ -102,7 +107,7 @@ class CaptchaAutoSolveCoordinator(
         var consecutiveOcrFailureCount = 0
         try {
             while (hofFailureCount < properties.maxAttempts) {
-                challenge = prepareIfRequired(accountId, challenge, allowVigilantePass)
+                challenge = prepareIfRequired(accountId, challenge, allowVigilantePass, scheduled)
                 if (challenge.status == STATUS_ANSWERED) return CaptchaAutoSolveOutcome.SOLVED
                 if (challenge.id != challengeId) return CaptchaAutoSolveOutcome.NO_PENDING_CHALLENGE
 
@@ -173,6 +178,13 @@ class CaptchaAutoSolveCoordinator(
         } catch (error: Exception) {
             if (error is CaptchaSubmissionAuthorizationCancelledException) return CaptchaAutoSolveOutcome.CANCELLED
             if (propagateInfrastructureFailure) throw error
+            if (error is ApiException && error.errorCode == ErrorCode.HOF_REQUEST_FAILED &&
+                captchaService.isVigilantePassChallenge(accountId, challengeId)
+            ) {
+                captchaService.invalidatePreparation(accountId, challengeId)
+                passMaintenance?.scheduleConfirmationRetry(accountId, "explicit-ocr-answer-result-unknown")
+                return CaptchaAutoSolveOutcome.CANCELLED
+            }
             log.warn(
                 "CAPTCHA automatic solve failed accountId={} challengeId={} errorType={} message={}",
                 accountId,
@@ -224,8 +236,12 @@ class CaptchaAutoSolveCoordinator(
         accountId: Long,
         challenge: CaptchaChallengeResponse,
         allowVigilantePass: Boolean,
+        scheduled: Boolean,
     ): CaptchaChallengeResponse =
-        if (challenge.status == STATUS_DETECTED) retryCaptcha503 { captchaService.prepareCurrent(accountId, allowVigilantePass) } else challenge
+        if (challenge.status == STATUS_DETECTED) retryCaptcha503 {
+            if (scheduled) captchaService.prepareScheduledCurrent(accountId)
+            else captchaService.prepareCurrent(accountId, allowVigilantePass)
+        } else challenge
 
     private fun <T> retryCaptcha503(action: () -> T): T {
         while (true) {

@@ -100,6 +100,7 @@ class CaptchaService(
             DEFAULT_PROMPT
         }
         val challengeKind = if (prompt == VIGILANTE_PASS_PROMPT) KIND_VIGILANTE_PASS else KIND_CAPTCHA
+        if (!notifyAutomation && challengeKind == KIND_VIGILANTE_PASS) requireScheduledPass(account.id)
         val detectedAt = timeProvider.now()
 
         if (existingChallenge?.challengeKind == KIND_VIGILANTE_PASS && challengeKind == KIND_VIGILANTE_PASS) {
@@ -165,9 +166,18 @@ class CaptchaService(
     }
 
     @Transactional
-    fun prepareCurrent(accountId: Long, allowVigilantePass: Boolean = true): CaptchaChallengeResponse {
+    fun prepareCurrent(accountId: Long, allowVigilantePass: Boolean = true): CaptchaChallengeResponse =
+        prepareCurrentInternal(accountId, allowVigilantePass, scheduled = false)
+
+    /** 예약 실행은 같은 계정 잠금 안에서 외부·직접 인증에 의한 새 예약을 다시 확인한다. */
+    @Transactional
+    fun prepareScheduledCurrent(accountId: Long): CaptchaChallengeResponse =
+        prepareCurrentInternal(accountId, allowVigilantePass = true, scheduled = true)
+
+    private fun prepareCurrentInternal(accountId: Long, allowVigilantePass: Boolean, scheduled: Boolean): CaptchaChallengeResponse {
         val account = captchaQueryRepository.findAccountByIdForUpdate(accountId)
             ?: throw ApiException(ErrorCode.RESOURCE_NOT_FOUND, "HOF 계정을 찾지 못했습니다.")
+        if (scheduled) requireScheduledPass(accountId)
         val challenge = captchaQueryRepository.findLatestActiveByAccountId(accountId)
             ?: if (passMaintenance?.get(accountId)?.passState == CaptchaPassMaintenanceEntity.PASS_REQUIRED) {
                 // 자동 관측은 form을 만들지 않는다. 이 직접 준비 요청에서만 최초 challenge를 만든다.
@@ -262,6 +272,13 @@ class CaptchaService(
         challenge.preparationVersion = nextVersion
         imageManager.deleteAfterCommit(accountId, challenge.id, previousVersion)
         return challenge.toResponse()
+    }
+
+    private fun requireScheduledPass(accountId: Long) {
+        val state = passMaintenance?.get(accountId) ?: return
+        if (!state.enabled || state.authSuspended || state.nextAuthenticationAt?.isAfter(timeProvider.now()) != false) {
+            throw CaptchaSubmissionAuthorizationCancelledException()
+        }
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
@@ -507,6 +524,16 @@ class CaptchaService(
         }
         val document = HofHtmlParser.parse(response.body, responseUrl)
         val pageText = document.text().trim()
+        if (challenge.challengeKind == KIND_VIGILANTE_PASS && (
+                response.statusCode !in 200..299 ||
+                    (!challengeParser.isCaptchaSuccessPage(pageText) &&
+                        !(document.selectFirst("#menu") != null &&
+                            challengeParser.parseVigilantePassState(document).remainingSeconds?.let { it > 0 } == true) &&
+                        !challengeParser.hasCaptchaSignal(document, pageText))
+                )
+        ) {
+            throw ApiException(ErrorCode.HOF_REQUEST_FAILED, "HOF 통행증 답안의 성공 여부를 확인하지 못했습니다.")
+        }
         if (!challengeParser.isCaptchaSuccessPage(pageText) && challengeParser.hasCaptchaSignal(document, pageText)) {
             val metadata = try {
                 extractChallengeMetadata(challenge.account, document, pageText, responseUrl)

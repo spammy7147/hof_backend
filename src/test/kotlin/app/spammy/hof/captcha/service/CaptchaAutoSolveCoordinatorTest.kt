@@ -205,7 +205,7 @@ class CaptchaAutoSolveCoordinatorTest {
         val detected = challenge(status = "DETECTED", version = 0)
         Mockito.`when`(captchaService.findCurrent(1L)).thenReturn(detected)
         Mockito.doThrow(ApiException(ErrorCode.HOF_SESSION_EXPIRED, "expired"))
-            .`when`(captchaService).prepareCurrent(1L)
+            .`when`(captchaService).prepareScheduledCurrent(1L)
 
         val error = assertFailsWith<ApiException> {
             coordinator.solve(1L, 7L) { true }

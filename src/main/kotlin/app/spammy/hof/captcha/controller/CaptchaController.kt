@@ -7,6 +7,7 @@ import app.spammy.hof.captcha.dto.SubmitCaptchaAnswerRequest
 import app.spammy.hof.captcha.service.CaptchaAutoSolveCoordinator
 import app.spammy.hof.captcha.service.CaptchaPreparationConsumedException
 import app.spammy.hof.captcha.service.CaptchaService
+import app.spammy.hof.captcha.service.CaptchaPassMaintenanceService
 import app.spammy.hof.common.error.ApiException
 import app.spammy.hof.common.error.ErrorCode
 import app.spammy.hof.common.security.CurrentAccountId
@@ -33,6 +34,7 @@ class CaptchaController(
     private val sessionRecoveryService: HofSessionRecoveryService,
     private val autoSolveCoordinator: CaptchaAutoSolveCoordinator,
     private val submissionGate: AccountExecutionSubmissionGate? = null,
+    private val passMaintenance: CaptchaPassMaintenanceService? = null,
 ) {
     private val log = LoggerFactory.getLogger(CaptchaController::class.java)
 
@@ -132,6 +134,15 @@ class CaptchaController(
                 } catch (error: ApiException) {
                     if (error.errorCode == ErrorCode.HOF_SESSION_EXPIRED) {
                         runCatching { captchaService.invalidateCurrentPreparation(accountId) }
+                    } else if (error.errorCode == ErrorCode.HOF_REQUEST_FAILED &&
+                        captchaService.isVigilantePassChallenge(accountId, challengeId)
+                    ) {
+                        runCatching {
+                            captchaService.invalidatePreparation(accountId, challengeId)
+                            passMaintenance?.scheduleConfirmationRetry(accountId, "manual-answer-result-unknown")
+                        }.onFailure { cleanupError ->
+                            log.warn("Manual pass answer recovery failed accountId={}", accountId, cleanupError)
+                        }
                     }
                     throw error
                 }

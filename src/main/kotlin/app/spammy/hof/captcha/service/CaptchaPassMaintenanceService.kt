@@ -266,7 +266,8 @@ class CaptchaPassMaintenanceService(
                 it.leaseToken == token &&
                     it.runPhase == RUN_PREPARING &&
                     it.enabled &&
-                    !it.authSuspended
+                    !it.authSuspended &&
+                    it.nextAuthenticationAt?.isAfter(timeProvider.now()) != true
             }
             ?: return false
         state.runPhase = RUN_RECOGNIZING

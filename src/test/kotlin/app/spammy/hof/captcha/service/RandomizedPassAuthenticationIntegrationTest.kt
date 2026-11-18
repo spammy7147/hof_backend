@@ -78,7 +78,7 @@ class RandomizedPassAuthenticationIntegrationTest {
     @Autowired private lateinit var wakeups: AutomationWakeupPort
     @Autowired private lateinit var transport: AutomationRecoveryIntegrationTest.ConsumerReplayTransport
     @Autowired private lateinit var convergence: ConvergenceStore
-    @Autowired private lateinit var captcha: CaptchaService
+    @MockitoSpyBean private lateinit var captcha: CaptchaService
     @Autowired private lateinit var controller: CaptchaController
     @Autowired private lateinit var automaticListener: CaptchaAutoSolveListener
     @Autowired private lateinit var statusRefresher: CaptchaPassStatusRefresher
@@ -102,6 +102,7 @@ class RandomizedPassAuthenticationIntegrationTest {
     private var loseAnswerResponse = false
     private var failAnswerBeforeApply = false
     private var preparations = 0
+    private var ambiguousAnswerStatus: Int? = null
 
     @BeforeEach
     fun prepare() {
@@ -148,6 +149,10 @@ class RandomizedPassAuthenticationIntegrationTest {
         Mockito.doAnswer { invocation ->
             val request = invocation.getArgument<HofRequest>(1)
             requests += request
+            if (request.url.contains("menu=police") && request.method == HofHttpMethod.POST && ambiguousAnswerStatus != null) {
+                return@doAnswer HofHttpResponse(requireNotNull(ambiguousAnswerStatus), request.url,
+                    if (ambiguousAnswerStatus == 500) "통행증이 발급되었습니다." else "", emptyMap())
+            }
             if (!request.url.contains("menu=police") && homeFailures > 0) {
                 homeFailures--
                 throw IllegalStateException("controlled home transport failure")
@@ -188,6 +193,89 @@ class RandomizedPassAuthenticationIntegrationTest {
         tasks.forEach { it.get(10, TimeUnit.SECONDS) }
         transport.delivered.forEach { jdbc.update("delete from automation_consumed_events where event_id = ?", it) }
         if (accountId != 0L) jdbc.update("delete from hof_accounts where id = ?", accountId)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["DETECT", "PREPARE"])
+    fun `예약 검사 뒤 외부 인증을 관측해도 남은 자동 작업은 새 준비와 인식을 시작하지 않는다`(boundary: String) {
+        maintenance.observe(accountId, menu(), clock.now().minusSeconds(5_400), clock.now().minusSeconds(5_400))
+        val reached = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val pause = org.mockito.stubbing.Answer<Any?> { invocation ->
+            reached.countDown()
+            assertTrue(resume.await(10, TimeUnit.SECONDS))
+            invocation.callRealMethod()
+        }
+        if (boundary == "DETECT") {
+            Mockito.doAnswer(pause).`when`(captcha).detectAndRecord(Mockito.any(HofAccountEntity::class.java)
+                ?: HofAccountEntity(loginId = "matcher", encryptedPassword = "test", createdAt = clock.now()),
+                Mockito.eq(CaptchaPassRenewalCoordinator.REQUIRED_PASS_HTML) ?: "", Mockito.anyString(), Mockito.eq(false))
+        } else {
+            Mockito.doAnswer(pause).`when`(captcha).prepareScheduledCurrent(accountId)
+        }
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+            val automatic = worker.submit { renewal.runDue(accountId) }
+            assertTrue(reached.await(10, TimeUnit.SECONDS))
+            passValidUntil = clock.now().plusSeconds(1_800)
+            statusRefresher.refresh(accountId)
+            assertEquals(if (boundary == "DETECT") "PREPARING" else "RECOGNIZING",
+                jdbc.queryForObject("select run_phase from captcha_pass_maintenance where account_id = ?", String::class.java, accountId))
+            val before = requests.size
+            resume.countDown()
+            automatic.get(10, TimeUnit.SECONDS)
+            assertEquals(before, requests.size, "새 미래 예약을 저장한 뒤 자동 준비 GET도 보내지 않는다.")
+            assertNull(captcha.findCurrent(accountId), "성공 뒤 늦은 합성 관측으로 새 challenge를 만들지 않는다.")
+            Mockito.verifyNoInteractions(recognizer)
+            assertEquals(clock.now().plusSeconds(5_400), maintenance.get(accountId).nextAuthenticationAt)
+        } finally {
+            resume.countDown()
+            worker.shutdownNow()
+            worker.awaitTermination(10, TimeUnit.SECONDS)
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = [200, 500])
+    fun `미확정 또는 오류 답안 응답은 성공 회차를 만들지 않고 짧게 재확인한다`(status: Int) {
+        maintenance.observe(accountId, menu(), clock.now().minusSeconds(5_400), clock.now().minusSeconds(5_400))
+        val original = maintenance.get(accountId).nextAuthenticationAt
+        ambiguousAnswerStatus = status
+        val scheduler = CaptchaPassMaintenanceScheduler(maintenance, renewal, clock, SyncTaskExecutor())
+        scheduler.runDue()
+        assertEquals(original, maintenance.get(accountId).nextAuthenticationAt)
+        assertEquals(clock.now().plusSeconds(60), maintenance.get(accountId).nextRefreshAt)
+        assertFalse(passValid)
+        ambiguousAnswerStatus = null
+        clock.current = assertNotNull(maintenance.get(accountId).nextRefreshAt)
+        scheduler.runDue()
+        assertTrue(passValid)
+        assertEquals(clock.now().plusSeconds(5_400), maintenance.get(accountId).nextAuthenticationAt)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["ANSWER", "OCR"])
+    fun `직접 답안 응답 유실도 기존 예약을 바꾸지 않고 상태 재확인부터 복구한다`(source: String) {
+        maintenance.observe(accountId, menu(), clock.now(), clock.now())
+        wakeups.wake(accountId, "LOST_MANUAL_PASS_TEST")
+        publisher.publishBatch()
+        val original = maintenance.get(accountId).nextAuthenticationAt
+        val prepared = controller.prepareCurrent(accountId)
+        loseAnswerResponse = true
+        if (source == "ANSWER") {
+            assertFailsWith<app.spammy.hof.common.error.ApiException> {
+                controller.submitAnswer(accountId, prepared.id, SubmitCaptchaAnswerRequest("1234", prepared.preparationVersion))
+            }
+        } else controller.retryAutomaticSolve(accountId, prepared.id)
+        assertEquals(original, maintenance.get(accountId).nextAuthenticationAt)
+        assertEquals(clock.now().plusSeconds(60), maintenance.get(accountId).nextRefreshAt)
+        clock.current = assertNotNull(maintenance.get(accountId).nextRefreshAt)
+        CaptchaPassMaintenanceScheduler(maintenance, renewal, clock, SyncTaskExecutor()).runDue()
+        assertEquals(1, requests.count { it.url.contains("menu=police") && it.method == HofHttpMethod.POST })
+        assertEquals(clock.now().plusSeconds(5_400), maintenance.get(accountId).nextAuthenticationAt)
+        assertNull(TransactionTemplate(transactions).execute { convergence.activeBattleGate(accountId) })
+        publisher.publishBatch()
+        Mockito.verify(decisions, Mockito.atLeast(2)).select(accountId)
     }
 
     @Test

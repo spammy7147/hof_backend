@@ -38,7 +38,9 @@ class CaptchaPassRenewalCoordinator(
                 runCatching { captcha.invalidatePreparation(accountId, challengeId) }
                     .onFailure { cleanup -> error.addSuppressed(cleanup) }
             }
-            if (error.isHofSessionExpired() && freshStatusCompleted) {
+            if (error is CaptchaSubmissionAuthorizationCancelledException) {
+                maintenance.finishCancelled(accountId, claim.token)
+            } else if (error.isHofSessionExpired() && freshStatusCompleted) {
                 recoverSessionAndContinue(accountId, claim)
             } else if (error.isHofSessionExpired()) {
                 terminal.finishLoginRequired(accountId, claim.token)
