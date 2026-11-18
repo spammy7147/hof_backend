@@ -21,6 +21,26 @@ class ExchangeTest {
     private val forms = HofFormParser()
     private val parser = ExchangePageParser()
 
+    @Test fun `같은 품목의 서로 다른 재료 교환은 각각 선택하고 해당 ItemT로 제출한다`() {
+        val html = fixture("emblem-variants.html")
+        val value = parse("emblem-variants.html", ExchangeMode.EMBLEM)
+        assertEquals(2, value.rows.size)
+        assertTrue(value.rows.all { it.selectable }, "원본에 radio가 있는 두 교환식을 모두 선택할 수 있어야 한다")
+        assertEquals(2, value.rows.map { it.id }.distinct().size)
+        assertEquals(listOf("0", "1"), value.rows.map { it.itemT })
+        assertTrue(value.rows.all { it.owned == null }, "재료 필요량을 결과 품목 보유량으로 표시하지 않는다")
+        value.rows.forEach { row ->
+            val context = service(TownFeatureId.EMBLEM_SHOP, EMBLEM_URL, html)
+            context.service.trade(7L, ExchangeMode.EMBLEM, ExchangeTradeRequest(row.id, value.currentCategoryId, 2))
+            val posts = context.requests().filter { it.method == HofHttpMethod.POST }
+            assertEquals(1, posts.size)
+            assertEquals(
+                mapOf("ItemT" to row.itemT, "list_type" to "other", "ItemNo" to "6594", "amount" to "2", "Create" to "Create"),
+                posts.single().formEntries.associate { it.name to it.value },
+            )
+        }
+    }
+
     @Test fun `교환상점은 동적 category와 radio 없는 행을 선택 불가로 보존한다`() {
         val value = parse("emblem.html", ExchangeMode.EMBLEM)
         assertEquals("전부(all)", value.categories.single { it.current }.label)
@@ -48,6 +68,15 @@ class ExchangeTest {
         )
         assertEquals("type_create:armor", armor.currentCategoryId)
         assertEquals(listOf("Guardian Plate (Armor)"), armor.rows.map { it.label })
+    }
+
+    @Test fun `전부 목록은 원본의 분류 결합 순서를 따른다`() {
+        val html = fixture("emblem-live-categories.html").replace(
+            "function ChangeTypecreate() { return Listtype_create('weapon'); }",
+            "function ChangeTypecreate() { if(mode == 'all') { html = Listtype_create('armor') + Listtype_create('weapon'); } }",
+        )
+        val value = parser.parse(ExchangeMode.EMBLEM, html, BASE, forms.parse(html, BASE), categoryCandidateId = "type_create:all")
+        assertEquals(listOf("Guardian Plate (Armor)", "Muramasa (Sword)"), value.rows.map { it.label })
     }
 
     @Test fun `유물 등급 교환은 대상 선택을 허용하지 않고 1개만 HOF에 위임한다`() {

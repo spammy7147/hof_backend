@@ -95,14 +95,29 @@ class ExchangePageParser(private val formParser: HofFormParser = HofFormParser()
         val expected = categories.map(CategoryContract::value).filterNot { it == ALL_CATEGORY }.toSet()
         if (catalog.keys != expected) throw ExchangeContractException("교환 분류와 정적 품목 목록이 일치하지 않습니다.")
         val fragment = if (current.value == ALL_CATEGORY) {
-            categories.asSequence().map(CategoryContract::value).filterNot { it == ALL_CATEGORY }
-                .joinToString("") { catalog.getValue(it) }
+            val expression = document.select("script").map(Element::data)
+                .mapNotNull { ALL_EXPRESSION.find(it)?.groupValues?.get(1) }.singleOrNull()
+            val order = expression?.let { value ->
+                if (LIST_CALL.replace(value, "").replace("+", "").isNotBlank()) {
+                    throw ExchangeContractException("전부 목록의 결합 표현식을 확인하지 못했습니다.")
+                }
+                LIST_CALL.findAll(value).map { it.groupValues[1] }.toList()
+            } ?: categories.map(CategoryContract::value).filterNot { it == ALL_CATEGORY }
+            if (order.size != expected.size || order.toSet() != expected) {
+                throw ExchangeContractException("전부 목록의 결합 분류가 일치하지 않습니다.")
+            }
+            order.joinToString("") { catalog.getValue(it) }
         } else catalog.getValue(current.value)
         val actionForm = document.select("form").filter(::isRawStaticActionForm).singleOrNull()
             ?: throw ExchangeContractException("교환 제출 양식을 하나로 확인하지 못했습니다.")
         val list = actionForm.select("#list").filter { it.closest("form") === actionForm }.singleOrNull()
             ?: throw ExchangeContractException("교환 품목 목록 위치를 하나로 확인하지 못했습니다.")
         list.html("<table>$fragment</table><input type=\"hidden\" name=\"$LIST_FIELD\" value=\"${current.value}\">")
+        // 같은 품목의 재료별 교환식을 ItemT까지 포함한 정체성으로 보존한다.
+        list.select("input[name=ItemNo]").groupBy { it.attr("value") }.values.filter { it.size > 1 }
+            .forEach { variants -> variants.forEachIndexed { index, input ->
+                input.attr("id", "exchange:${input.attr("value")}:${itemT(input) ?: "unresolved-$index"}")
+            } }
         return MaterializedCatalog(document.outerHtml(), categories, current.id)
     }
 
@@ -182,7 +197,7 @@ class ExchangePageParser(private val formParser: HofFormParser = HofFormParser()
             selectable = candidate != null && (!requiresItemT || itemT != null),
             detail = detail,
             cost = PRICE.find(label)?.groupValues?.get(1)?.number(),
-            owned = OWNED.find(label)?.groupValues?.get(1)?.intNumber(),
+            owned = null,
             minQuantity = candidate?.minQuantity ?: 1,
             maxQuantity = candidate?.let { it.maxQuantity ?: MAX_TRADE_QUANTITY },
             itemT = itemT,
@@ -229,11 +244,15 @@ class ExchangePageParser(private val formParser: HofFormParser = HofFormParser()
             val controls = domForm.select("input[name=${css(candidate.inputName)}]").filter {
                 it.closest("form") === domForm && it.attr("value").trim().ifBlank { "on" } == candidate.inputValue
             }
-            val control = controls.singleOrNull() ?: return@mapNotNull null
-            val sources = listOf(control.attr("onclick"), control.closest("tr")?.attr("onclick").orEmpty())
-            val values = sources.flatMap { source -> ITEM_T_ASSIGNMENT.findAll(source).map { it.groupValues[3] }.toList() }.distinct()
-            candidate to (values.singleOrNull() ?: return@mapNotNull null)
+            val control = controls.singleOrNull { it.id() == candidate.id }
+                ?: controls.singleOrNull() ?: return@mapNotNull null
+            candidate to (itemT(control) ?: return@mapNotNull null)
         }.toMap()
+
+    private fun itemT(control: Element): String? =
+        listOf(control.attr("onclick"), control.closest("tr")?.attr("onclick").orEmpty())
+            .flatMap { source -> ITEM_T_ASSIGNMENT.findAll(source).map { it.groupValues[3] }.toList() }
+            .distinct().singleOrNull()
 
     private fun hasScalar(form: Element, name: String): Boolean = form.select("input[name=${css(name)}]")
         .count { it.closest("form") === form && !it.hasAttr("disabled") } == 1
@@ -282,7 +301,6 @@ class ExchangePageParser(private val formParser: HofFormParser = HofFormParser()
 
     private fun clean(value: String) = value.replace(Regex("\\s+"), " ").trim()
     private fun String.number() = replace(",", "").toLongOrNull()
-    private fun String.intNumber() = number()?.takeIf { it <= Int.MAX_VALUE }?.toInt()
     private fun css(value: String) = "'${value.replace("'", "\\'")}'"
 
     private companion object {
@@ -295,7 +313,6 @@ class ExchangePageParser(private val formParser: HofFormParser = HofFormParser()
         val PRICE = Regex("[$]\\s*([\\d,]+)")
         val LEADING_PRICE = Regex("^[$]\\s*[\\d,]+\\s*")
         val DETAIL_SEPARATOR = Regex("\\s+/\\s+")
-        val OWNED = Regex("[x×]\\s*([\\d,]+)", RegexOption.IGNORE_CASE)
         val CURRENCY_WORD = Regex("보유|Coin|Statue|Shard|Ticket|Memo|Certificate|조각|주화|증표", RegexOption.IGNORE_CASE)
         val CURRENCY_QUANTITY = Regex("(?::|：|x|×)\\s*([\\d,]+)\\s*(?:개|보유중|보유 중)?", RegexOption.IGNORE_CASE)
         val HISTORY_WORD = Regex("교환|마제즈|결과|성공|실패", RegexOption.IGNORE_CASE)
@@ -307,6 +324,8 @@ class ExchangePageParser(private val formParser: HofFormParser = HofFormParser()
         val LIST_FUNCTION = Regex("function\\s+Listtype_create\\s*\\([^)]*\\)\\s*\\{([\\s\\S]*?)\\n\\}\\s*function\\s+ChangeTypecreate\\b")
         val LIST_CASE_LABEL = Regex("case\\s+[\"']([A-Za-z0-9_-]{1,80})[\"']\\s*:")
         val LIST_CASE_ASSIGNMENT = Regex("case\\s+[\"']([A-Za-z0-9_-]{1,80})[\"']\\s*:\\s*html\\s*=\\s*([\\s\\S]*?)\\s*;\\s*break\\s*;")
+        val ALL_EXPRESSION = Regex("if\\s*\\(\\s*mode\\s*==\\s*['\"]all['\"]\\s*\\)\\s*\\{\\s*html\\s*=\\s*([^;]+);")
+        val LIST_CALL = Regex("Listtype_create\\(\\s*['\"]([A-Za-z0-9_-]{1,80})['\"]\\s*\\)")
         val SAFE_CATEGORY_TOKEN = Regex("[A-Za-z0-9_-]{1,80}")
         const val CATEGORY_FIELD = "type_create"
         const val LIST_FIELD = "list_type"

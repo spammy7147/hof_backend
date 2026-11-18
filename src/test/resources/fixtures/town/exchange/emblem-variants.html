@@ -1,0 +1,20 @@
+<html><body>
+<form id="create"><select name="type_create"><option value="other">그 외(other)</option><option value="all">전부(all)</option></select></form>
+<script>
+function Listtype_create(mode) {
+  switch(mode) {
+    case "other":
+      html = '<tr><td class="td7"><input type="radio" name="ItemNo" value="6594" onClick=document.getElementById("ItemT").value=0;></td><td class="td7">$&nbsp;0</td><td class="td8"><img src="./image/icon/questC.gif" class="vcent">Hard Challenger Scroll<span class="light"> (Material)</span> / <font color=b22222>Bind</font> / <span style="font-size:80%">투기장 본선 진출권. 이것이 있어야만 무투회 본선에 나갈 수 있다.</span> /<img src="./image/icon/KnightEmblem1.gif" class="vcent">Millenium Festival Emblem x <span class="bold" style="font-size:80%">10</span><span class="light">(14203)</span></td></tr><tr><td class="td7"><input type="radio" name="ItemNo" value="6594" onClick=document.getElementById("ItemT").value=1;></td><td class="td7">$&nbsp;0</td><td class="td8"><img src="./image/icon/questC.gif" class="vcent">Hard Challenger Scroll<span class="light"> (Material)</span> / <font color=b22222>Bind</font> / <span style="font-size:80%">투기장 본선 진출권. 이것이 있어야만 무투회 본선에 나갈 수 있다.</span> /<img src="./image/icon/KnightEmblem1.gif" class="vcent">Millenium Festival Gold Emblem x <span class="bold" style="font-size:80%">5</span><span class="light">(6141)</span></td></tr>';
+      break;
+  }
+  return(html);
+}
+function ChangeTypecreate() { return Listtype_create('other'); }
+</script>
+<form method="post" action="?menu=create2">
+  <input type="hidden" id="ItemT" name="ItemT">
+  <div id="list"><table><tr><td class="td7"><input type="radio" name="ItemNo" value="6594" onClick=document.getElementById("ItemT").value=0;></td><td class="td7">$&nbsp;0</td><td class="td8"><img src="./image/icon/questC.gif" class="vcent">Hard Challenger Scroll<span class="light"> (Material)</span> / <font color=b22222>Bind</font> / <span style="font-size:80%">투기장 본선 진출권. 이것이 있어야만 무투회 본선에 나갈 수 있다.</span> /<img src="./image/icon/KnightEmblem1.gif" class="vcent">Millenium Festival Emblem x <span class="bold" style="font-size:80%">10</span><span class="light">(14203)</span></td></tr><tr><td class="td7"><input type="radio" name="ItemNo" value="6594" onClick=document.getElementById("ItemT").value=1;></td><td class="td7">$&nbsp;0</td><td class="td8"><img src="./image/icon/questC.gif" class="vcent">Hard Challenger Scroll<span class="light"> (Material)</span> / <font color=b22222>Bind</font> / <span style="font-size:80%">투기장 본선 진출권. 이것이 있어야만 무투회 본선에 나갈 수 있다.</span> /<img src="./image/icon/KnightEmblem1.gif" class="vcent">Millenium Festival Gold Emblem x <span class="bold" style="font-size:80%">5</span><span class="light">(6141)</span></td></tr></table></div>
+  <input type="text" name="amount" value="1">
+  <input type="submit" name="Create" value="Create">
+</form>
+</body></html>
