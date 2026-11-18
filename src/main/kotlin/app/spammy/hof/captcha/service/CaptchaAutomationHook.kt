@@ -33,7 +33,7 @@ class CaptchaAutomationHook(
 
     /** 캡차 답변 commit 뒤 typed 자동화가 최신 설정으로 재개할 수 있게 전달한다. */
     fun answered(challenge: CaptchaChallengeEntity, confirmPass: Boolean = true) {
-        if (challenge.challengeKind == KIND_VIGILANTE_PASS && challenge.answer != null) {
+        if (confirmPass && challenge.challengeKind == KIND_VIGILANTE_PASS && challenge.answer != null) {
             passMaintenance.recordAuthenticationSuccess(
                 challenge.account.id,
                 challenge.id,

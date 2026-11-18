@@ -50,7 +50,16 @@ class CaptchaPassMaintenanceService(
             account = account,
             updatedAt = responseObservedAt,
         )
-        if (state.nextAuthenticationAt == null) scheduleAuthentication(state, responseObservedAt)
+        // 새 응답의 최소 만료도 이전 관측의 최대 만료를 넘는 경우만 외부 재발급이다.
+        // 응답 지연이나 카운트다운 반올림만으로 같은 통행증의 예약을 다시 뽑지 않는다.
+        val externallyRenewed = !observed.required && (
+            state.passState == CaptchaPassMaintenanceEntity.PASS_REQUIRED ||
+                state.validUntil?.let { previousUntil ->
+                    requestStartedAt.plusSeconds(requireNotNull(observed.remainingSeconds).toLong())
+                        .isAfter(previousUntil.plusSeconds(1))
+                } == true
+            )
+        if (state.nextAuthenticationAt == null || externallyRenewed) scheduleAuthentication(state, responseObservedAt)
         state.observedAt = requestStartedAt
         state.updatedAt = responseObservedAt
         if (observed.required) {

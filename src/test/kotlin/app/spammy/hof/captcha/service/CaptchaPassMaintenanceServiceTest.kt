@@ -49,6 +49,28 @@ class CaptchaPassMaintenanceServiceTest {
     }
 
     @Test
+    fun `응답 지연과 1초 반올림은 같은 통행증이며 확실한 만료 연장만 새 예약을 만든다`() {
+        val account = account("pass-external-countdown")
+        val start = clock.now()
+        service.observe(account.id, "<div id='menu'>0:30:00</div>", start, start.plusSeconds(10))
+        val original = service.get(account.id).nextAuthenticationAt
+        clock.current = start.plusSeconds(100)
+        service.observe(account.id, "<div id='menu'>0:28:21</div>", clock.now(), clock.now().plusSeconds(20))
+        assertEquals(original, service.get(account.id).nextAuthenticationAt)
+        assertFalse(service.observe(account.id, "<div>0:30:00</div>", clock.now(), clock.now()))
+        assertEquals(original, service.get(account.id).nextAuthenticationAt)
+
+        clock.current = start.plusSeconds(200)
+        service.observe(account.id, "<div id='menu'>0:30:00</div>", clock.now(), clock.now())
+        val renewed = kotlin.test.assertNotNull(service.get(account.id).nextAuthenticationAt)
+        assertTrue(renewed >= clock.now().plusSeconds(1_800))
+        assertTrue(renewed <= clock.now().plusSeconds(7_200))
+        clock.current = clock.now().plusSeconds(10)
+        service.observe(account.id, "<div id='menu'>0:29:50</div>", clock.now(), clock.now())
+        assertEquals(renewed, service.get(account.id).nextAuthenticationAt)
+    }
+
+    @Test
     fun `active countdown from a complete menu becomes the authoritative account pass state`() {
         val account = account("pass-active")
 

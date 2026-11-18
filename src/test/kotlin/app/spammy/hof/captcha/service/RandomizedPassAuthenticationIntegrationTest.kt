@@ -15,6 +15,7 @@ import app.spammy.hof.automation.service.*
 import app.spammy.hof.battle.dto.BattlePatternLoadRequest
 import app.spammy.hof.captcha.controller.CaptchaController
 import app.spammy.hof.captcha.dto.SubmitCaptchaAnswerRequest
+import app.spammy.hof.captcha.entity.CaptchaChallengeEntity
 import app.spammy.hof.character.entity.CharacterEntity
 import app.spammy.hof.external.client.HofBinaryGateway
 import app.spammy.hof.external.client.HofGateway
@@ -28,6 +29,7 @@ import app.spammy.hof.status.entity.HofStatusSnapshotEntity
 import jakarta.persistence.EntityManager
 import java.time.LocalDate
 import java.time.Instant
+import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
@@ -39,6 +41,8 @@ import kotlin.random.Random
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.EnumSource
 import org.mockito.Mockito
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
@@ -75,6 +79,7 @@ class RandomizedPassAuthenticationIntegrationTest {
     @Autowired private lateinit var captcha: CaptchaService
     @Autowired private lateinit var controller: CaptchaController
     @Autowired private lateinit var automaticListener: CaptchaAutoSolveListener
+    @Autowired private lateinit var statusRefresher: CaptchaPassStatusRefresher
     @MockitoBean private lateinit var gateway: HofGateway
     @MockitoBean private lateinit var images: HofBinaryGateway
     @MockitoBean private lateinit var recognizer: CaptchaImageRecognizer
@@ -85,7 +90,8 @@ class RandomizedPassAuthenticationIntegrationTest {
     @MockitoSpyBean private lateinit var decisions: AutomationDecisionSource
     private var accountId = 0L
     private var entryId = 0L
-    private var passValid = false
+    @Volatile private var passValidUntil: Instant? = null
+    private val passValid: Boolean get() = passValidUntil?.isAfter(clock.now()) == true
     private val requests = CopyOnWriteArrayList<HofRequest>()
     private val tasks = CopyOnWriteArrayList<CompletableFuture<Void>>()
     private val characters = listOf("900001", "900002")
@@ -137,14 +143,16 @@ class RandomizedPassAuthenticationIntegrationTest {
             requests += request
             val body = when {
                 request.url.contains("menu=police") && request.method == HofHttpMethod.POST -> {
-                    passValid = true
+                    passValidUntil = clock.now().plusSeconds(1_800)
                     "통행증이 발급되었습니다."
                 }
+                request.url.contains("menu=police") && passValid -> "통행증이 발급되었습니다."
                 request.url.contains("menu=police") -> """<form action='index.php?menu=police' method='post'>
                     <img src='captcha.png'><input name='captcha'><input type='submit' value='인증'></form>"""
                 request.url.contains("?char=") -> if (passValid) {
                     app.spammy.hof.character.service.currentPatternForm() + app.spammy.hof.character.service.savedPatternLoadForm(1)
                 } else "자경단에서 통행증을 발급받아주세요."
+                request.method == HofHttpMethod.POST && !passValid -> "자경단에서 통행증을 발급받아주세요."
                 request.method == HofHttpMethod.POST -> """<h2>Show Detail( 1 turns. )</h2><h1>테스트은(는) 승리했다!</h1>
                     <div>남은 HP : 0/100 생존자 : 0/1 총 데미지 : 0</div>
                     <div>남은 HP : 100/100 생존자 : 1/1 총 데미지 : 100 턴 : 1/100 획득 경험치 : 1 획득 Funds : $ 1</div>"""
@@ -160,6 +168,91 @@ class RandomizedPassAuthenticationIntegrationTest {
         tasks.forEach { it.get(10, TimeUnit.SECONDS) }
         transport.delivered.forEach { jdbc.update("delete from automation_consumed_events where event_id = ?", it) }
         if (accountId != 0L) jdbc.update("delete from hof_accounts where id = ?", accountId)
+    }
+
+    @Test
+    fun `이전 만료 예약만 있는 계정은 첫 새 관측으로 예약하고 자동 인증을 미룬다`() {
+        maintenance.setEnabled(accountId, true)
+        jdbc.update("update captcha_pass_maintenance set pass_state = 'VALID', valid_until = ?, observed_at = ?, authentication_basis_at = null, next_authentication_at = null where account_id = ?",
+            java.sql.Timestamp.from(clock.now().minusSeconds(60)), java.sql.Timestamp.from(clock.now().minusSeconds(1_860)), accountId)
+
+        CaptchaPassMaintenanceScheduler(maintenance, renewal, clock, SyncTaskExecutor()).runDue()
+
+        val state = maintenance.get(accountId)
+        assertEquals(clock.now().plusSeconds(5_400), state.nextAuthenticationAt)
+        assertEquals(state.nextAuthenticationAt, state.nextRefreshAt)
+        assertEquals("REQUIRED", state.passState)
+        assertTrue(requests.none { it.url.contains("menu=police") })
+        Mockito.verifyNoInteractions(recognizer, images)
+        assertNull(TransactionTemplate(transactions).execute { convergence.activeBattleGate(accountId) })
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = TypedAutomationLifecycle::class, names = ["PAUSED", "STOPPED"])
+    fun `콘텐츠 사용자 정지 중에도 인증만 갱신하며 콘텐츠를 시작하지 않는다`(lifecycle: TypedAutomationLifecycle) {
+        jdbc.update("update typed_automation_runtime_states set lifecycle_status = ?, stop_reason = ? where account_id = ?",
+            lifecycle.name, if (lifecycle == TypedAutomationLifecycle.STOPPED) "MANUAL_STOP" else null, accountId)
+        maintenance.observe(accountId, menu(), clock.now().minusSeconds(5_400), clock.now().minusSeconds(5_400))
+
+        CaptchaPassMaintenanceScheduler(maintenance, renewal, clock, SyncTaskExecutor()).runDue()
+        publisher.publishBatch()
+
+        assertEquals(1, requests.count { it.url.contains("menu=police") && it.method == HofHttpMethod.POST })
+        assertEquals(lifecycle.name, jdbc.queryForObject("select lifecycle_status from typed_automation_runtime_states where account_id = ?", String::class.java, accountId))
+        assertTrue(requests.none { it.method == HofHttpMethod.POST && !it.url.contains("menu=police") })
+        Mockito.verify(decisions, Mockito.never()).select(accountId)
+    }
+
+    @Test
+    fun `외부 인증 뒤 과거 답안의 미완료 관문 해소는 새 인증 예약을 덮어쓰지 않는다`() {
+        maintenance.observe(accountId, menu(), clock.now(), clock.now())
+        TransactionTemplate(transactions).executeWithoutResult {
+            val account = entityManager.find(HofAccountEntity::class.java, accountId)
+            val old = CaptchaChallengeEntity(account = account, status = "ANSWERED",
+                prompt = CaptchaChallengeParser.VIGILANTE_PASS_PROMPT,
+                challengeKind = CaptchaChallengeEntity.KIND_VIGILANTE_PASS,
+                imageUrl = null, sourceUrl = "https://hof.zerosic.com/index.php", answer = "old-answer",
+                createdAt = clock.now().minusSeconds(3_700), answeredAt = clock.now().minusSeconds(3_600))
+            entityManager.persist(old)
+            entityManager.flush()
+            convergence.openBattleGate(accountId, old.id, "CAPTCHA_REQUIRED", clock.now())
+        }
+        clock.current = clock.now().plusSeconds(600)
+        passValidUntil = clock.now().plusSeconds(1_800)
+
+        statusRefresher.refresh(accountId)
+
+        val state = maintenance.get(accountId)
+        assertEquals(clock.now().plusSeconds(5_400), state.nextAuthenticationAt)
+        assertEquals("VALID", state.passState)
+        assertNull(TransactionTemplate(transactions).execute { convergence.activeBattleGate(accountId) })
+        assertTrue(requests.none { it.url.contains("menu=police") })
+    }
+
+    @Test
+    fun `외부 새 인증은 관측 시각부터 한 번 예약하고 관문을 풀어 실제 다음 판단을 실행한다`() {
+        maintenance.observe(accountId, menu(), clock.now(), clock.now())
+        val original = assertNotNull(maintenance.get(accountId).nextAuthenticationAt)
+        wakeups.wake(accountId, "EXTERNAL_PASS_TEST")
+        publisher.publishBatch()
+        assertNotNull(TransactionTemplate(transactions).execute { convergence.activeBattleGate(accountId) })
+
+        clock.current = clock.now().plusSeconds(600)
+        passValidUntil = clock.now().plusSeconds(1_800)
+        statusRefresher.refresh(accountId)
+
+        val scheduled = assertNotNull(maintenance.get(accountId).nextAuthenticationAt)
+        assertEquals(clock.now().plusSeconds(5_400), scheduled)
+        assertTrue(scheduled > original)
+        assertNull(TransactionTemplate(transactions).execute { convergence.activeBattleGate(accountId) })
+        publisher.publishBatch()
+        Mockito.verify(decisions, Mockito.atLeast(2)).select(accountId)
+        assertTrue(requests.any { it.method == HofHttpMethod.POST && !it.url.contains("menu=police") && !it.url.contains("?char=") })
+
+        clock.current = clock.now().plusSeconds(10)
+        statusRefresher.refresh(accountId)
+        assertEquals(scheduled, maintenance.get(accountId).nextAuthenticationAt)
+        assertTrue(requests.none { it.url.contains("menu=police") })
     }
 
     @Test
@@ -280,6 +373,9 @@ class RandomizedPassAuthenticationIntegrationTest {
         assertTrue(transport.delivered.isNotEmpty())
     }
 
-    private fun menu(): String = if (passValid) "<div id='menu'>0:30:00</div>"
-        else "<div id='menu'><font color='red'>자경단</font></div>"
+    private fun menu(): String {
+        if (!passValid) return "<div id='menu'><font color='red'>자경단</font></div>"
+        val seconds = Duration.between(clock.now(), passValidUntil).seconds
+        return "<div id='menu'>${seconds / 3_600}:${(seconds % 3_600 / 60).toString().padStart(2, '0')}:${(seconds % 60).toString().padStart(2, '0')}</div>"
+    }
 }
