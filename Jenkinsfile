@@ -42,7 +42,7 @@ pipeline {
             }
         }
 
-        stage('Test') {
+        stage('Scenario tests') {
             steps {
                 sh './gradlew test --build-cache --console=plain'
             }

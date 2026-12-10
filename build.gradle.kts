@@ -43,13 +43,7 @@ dependencies {
 	runtimeOnly("org.postgresql:postgresql")
 	annotationProcessor("org.springframework.boot:spring-boot-configuration-processor")
 	kapt("com.querydsl:querydsl-apt:5.1.0:jakarta")
-	testImplementation("org.springframework.boot:spring-boot-starter-actuator-test")
-	testImplementation("org.springframework.boot:spring-boot-starter-data-jpa-test")
-	testImplementation("org.springframework.boot:spring-boot-starter-flyway-test")
-	testImplementation("org.springframework.boot:spring-boot-starter-security-test")
-	testImplementation("org.springframework.boot:spring-boot-starter-validation-test")
 	testImplementation("org.springframework.boot:spring-boot-starter-webmvc-test")
-	testImplementation("org.springframework.kafka:spring-kafka-test")
 	testImplementation("org.jetbrains.kotlin:kotlin-test-junit5")
 	testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
@@ -70,20 +64,10 @@ allOpen {
 	annotation("jakarta.persistence.Embeddable")
 }
 
-tasks.withType<Test> {
+tasks.test {
 	useJUnitPlatform()
-	// Show progress while process-restart checks run on slower CI agents.
-	testLogging.events("started", "passed", "skipped", "failed")
-	// JenkinsfileTest inspects Jenkinsfile; changes must invalidate Gradle's test cache.
-	inputs.files("Jenkinsfile")
-		.withPathSensitivity(PathSensitivity.RELATIVE)
-	// 선택적 PostgreSQL 경합 검사의 실행/생략이 이전 DB 환경의 결과를 재사용하지 않게 한다.
-	inputs.property("postgresTestUrl", providers.environmentVariable("HOF_TEST_POSTGRES_URL").orElse(""))
-	// Keep the complete Spring suite within the 4 GB Jenkins agent while avoiding the default 512 MB test OOM.
+	testLogging.events("passed", "failed")
 	maxHeapSize = "1g"
-	systemProperty("spring.test.context.cache.maxSize", "8")
-	// 연결 재사용 테스트는 운영 환경변수와 독립적으로 4초 정책을 검증한다.
-	systemProperty("jdk.httpclient.keepalive.timeout", "4")
 }
 
 tasks.named<org.springframework.boot.gradle.tasks.run.BootRun>("bootRun") {
@@ -92,9 +76,13 @@ tasks.named<org.springframework.boot.gradle.tasks.run.BootRun>("bootRun") {
 		.orElse("-Djdk.httpclient.keepalive.timeout=4").get())
 }
 
+val seedTools = sourceSets.create("seed") {
+	compileClasspath += sourceSets.main.get().output + sourceSets.main.get().compileClasspath
+	runtimeClasspath += sourceSets.main.get().runtimeClasspath
+}
+
 tasks.register<JavaExec>("generateBattleMapSeed") {
-	dependsOn(tasks.testClasses)
-	classpath = sourceSets["test"].runtimeClasspath
+	classpath = seedTools.runtimeClasspath
 	mainClass.set("app.spammy.hof.battle.seed.BattleMapSeedGenerator")
 }
 

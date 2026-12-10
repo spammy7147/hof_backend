@@ -1,5 +1,13 @@
 # HOF backend
 
+## 시나리오 테스트
+
+`./gradlew test`(Windows에서는 `.\gradlew.bat test`)로 Jenkins 배포 전과 같은 시나리오를 실행한다.
+
+- 앱에서 로그인한 뒤 세션을 갱신해 자동화 목록을 읽고 로그아웃한다.
+- 중단된 자동화를 시작 복구로 깨워 낚시 결과를 저장하고, 다음 판단에서 같은 낚시를 다시 제출하지 않는지 확인한다.
+- Android 릴리스를 등록하고 이전 버전 앱이 업데이트를 조회해 안내받은 APK를 다운로드한다.
+
 ## Runtime profile
 
 - `dev`: 홈서버 PostgreSQL·Kafka·Redis 설정을 사용하지만 캡차 push event를 만들지 않는다.
