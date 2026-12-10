@@ -10,6 +10,8 @@ pipeline {
     }
 
     environment {
+        JAVA_HOME = '/opt/java/openjdk'
+        PATH = "/opt/java/openjdk/bin:${env.PATH}"
         REGISTRY = 'registry.spammy.app'
         DEPLOY_HOST = '192.168.50.202'
         DEPLOY_USER = 'spammy'
