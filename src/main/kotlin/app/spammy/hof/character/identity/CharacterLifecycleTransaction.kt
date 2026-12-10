@@ -12,6 +12,7 @@ import app.spammy.hof.character.repository.CharacterOperationJobQueryRepository
 import app.spammy.hof.common.error.ApiException
 import app.spammy.hof.common.error.ErrorCode
 import app.spammy.hof.common.time.TimeProvider
+import app.spammy.hof.party.repository.PartyPresetQueryRepository
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 
@@ -25,6 +26,7 @@ class CharacterLifecycleTransaction(
     private val histories: CharacterHofIdHistoryRepository,
     private val timeProvider: TimeProvider,
     private val jobs: CharacterOperationJobQueryRepository,
+    private val presets: PartyPresetQueryRepository,
 ) {
     @Transactional
     fun link(
@@ -51,6 +53,10 @@ class CharacterLifecycleTransaction(
             ?.let { provisional ->
                 require(userConfirmed || provisional.id == provisionalCharacterId) {
                     "이미 다른 캐릭터로 관측된 HOF ID는 사용자 확인 없이 연결할 수 없습니다."
+                }
+                if (reason == CharacterHofIdLinkReason.MANUAL_LINK) {
+                    // owned()가 프리셋 저장과 같은 계정 행을 잠근 상태에서 확인한다.
+                    requireNoPresetReferences(accountId, provisional.id)
                 }
                 character.rosterOrder = provisional.rosterOrder ?: character.rosterOrder
                 characters.delete(provisional)
@@ -113,9 +119,23 @@ class CharacterLifecycleTransaction(
         }
     }
 
+    private fun requireNoPresetReferences(accountId: Long, characterId: Long) {
+        val affectedPresets = presets.findReferencingCharacter(accountId, characterId)
+            .map { PresetReference(id = it.id, name = it.name) }
+        if (affectedPresets.isEmpty()) return
+        val names = affectedPresets.joinToString(", ") { it.name }
+        throw ApiException(
+            ErrorCode.CHARACTER_LINK_PRESET_CONFLICT,
+            "새 캐릭터를 사용하는 파티 프리셋을 수정한 뒤 다시 시도해 주세요. $names",
+            details = mapOf("affectedPresets" to affectedPresets),
+        )
+    }
+
     private fun owned(accountId: Long, characterId: Long) =
         accounts.findByIdForUpdate(accountId)?.let {
             query.findByAccountIdAndIdForUpdate(accountId, characterId)
         }
             ?: throw ApiException(ErrorCode.RESOURCE_NOT_FOUND, "캐릭터를 찾지 못했습니다.")
+
+    private data class PresetReference(val id: Long, val name: String)
 }

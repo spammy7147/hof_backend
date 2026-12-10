@@ -10,4 +10,5 @@ open class ApiException(
     override val message: String,
     override val cause: Throwable? = null,
     val retryAfterSeconds: Long? = null,
+    val details: Map<String, Any>? = null,
 ) : RuntimeException(message, cause)

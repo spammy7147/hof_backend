@@ -23,6 +23,19 @@ class PartyPresetQueryRepository(
     fun hasCharacterReference(characterId: Long): Boolean = queryFactory.selectOne().from(partyPresetMemberEntity)
         .where(partyPresetMemberEntity.character.id.eq(characterId)).fetchFirst() != null
 
+    fun findReferencingCharacter(accountId: Long, characterId: Long): List<PartyPresetEntity> =
+        queryFactory
+            .select(partyPresetEntity)
+            .distinct()
+            .from(partyPresetMemberEntity)
+            .join(partyPresetMemberEntity.preset, partyPresetEntity)
+            .where(
+                partyPresetEntity.account.id.eq(accountId),
+                partyPresetMemberEntity.character.id.eq(characterId),
+            )
+            .orderBy(partyPresetEntity.id.asc())
+            .fetch()
+
     /** 미분류 프리셋을 먼저 두고 폴더 ID, 표시 순서, ID 순으로 안정적으로 반환한다. */
     fun findAllByAccountId(accountId: Long): List<PartyPresetEntity> =
         queryFactory

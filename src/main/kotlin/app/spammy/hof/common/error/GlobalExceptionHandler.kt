@@ -28,6 +28,7 @@ class GlobalExceptionHandler(
                     code = code.name,
                     message = exception.message.orEmpty(),
                     timestamp = timeProvider.now(),
+                    details = exception.details,
                 ),
             )
     }
