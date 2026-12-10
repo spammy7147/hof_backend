@@ -9,6 +9,11 @@ import kotlin.test.assertTrue
 class JenkinsfileTest {
     private val source = Path.of("Jenkinsfile").readText()
 
+	@Test
+	fun `Jenkins keeps the time limit needed by the full backend test suite`() {
+		assertTrue(source.contains("timeout(time: 150, unit: 'MINUTES')"))
+	}
+
     @Test
     fun `Jenkins pushes Jib image to Zot and deploys to 202 via Docker Compose`() {
         listOf(
