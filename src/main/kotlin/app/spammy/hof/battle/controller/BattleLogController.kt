@@ -2,6 +2,7 @@ package app.spammy.hof.battle.controller
 
 import app.spammy.hof.battle.dto.BattleLogResponse
 import app.spammy.hof.battle.dto.BattleLogHtmlResponse
+import app.spammy.hof.battle.dto.BattleLogPageResponse
 import app.spammy.hof.battle.dto.BattleStatsResponse
 import app.spammy.hof.battle.dto.AdventureMapStatsPeriod
 import app.spammy.hof.battle.service.BattleLogService
@@ -39,6 +40,14 @@ class BattleLogController(
         @RequestParam(required = false) outcome: String?,
     ): List<BattleLogResponse> =
         battleLogService.findRecent(accountId = accountId, limit = limit, offset = offset, outcome = outcome)
+
+    @GetMapping("/logs/page")
+    fun findLogPage(
+        @CurrentAccountId accountId: Long,
+        @RequestParam(defaultValue = "20") limit: Int,
+        @RequestParam(required = false) cursor: String?,
+        @RequestParam(required = false) outcome: String?,
+    ): BattleLogPageResponse = battleLogService.findPage(accountId, limit, cursor, outcome)
 
     /**
      * 기간별 Funds와 모험맵 패배·무승부 집계를 반환한다.

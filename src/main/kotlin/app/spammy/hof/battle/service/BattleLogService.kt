@@ -2,6 +2,7 @@ package app.spammy.hof.battle.service
 
 import app.spammy.hof.account.entity.HofAccountEntity
 import app.spammy.hof.battle.dto.BattleLogHtmlResponse
+import app.spammy.hof.battle.dto.BattleLogPageResponse
 import app.spammy.hof.battle.dto.BattleLogResponse
 import app.spammy.hof.battle.dto.AdventureMapOutcomeStatsResponse
 import app.spammy.hof.battle.dto.AdventureMapStatsPeriod
@@ -12,6 +13,7 @@ import app.spammy.hof.battle.dto.RunBattleRequest
 import app.spammy.hof.battle.entity.BattleLogEntity
 import app.spammy.hof.battle.entity.BattleLogLootEntity
 import app.spammy.hof.battle.entity.BattleLogParticipantEntity
+import app.spammy.hof.battle.repository.BattleLogBoundary
 import app.spammy.hof.battle.repository.BattleLogLootCommandRepository
 import app.spammy.hof.battle.repository.BattleLogParticipantCommandRepository
 import app.spammy.hof.battle.repository.BattleLogQueryRepository
@@ -32,7 +34,9 @@ import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.format.DateTimeParseException
 import java.time.temporal.TemporalAdjusters
+import java.util.Base64
 
 /**
  * 전투 결과 부모와 참가자/전리품 자식을 기록하고 필터 가능한 로그와 기간 통계를 제공하는 서비스다.
@@ -162,11 +166,47 @@ class BattleLogService(
         battleLogQueryRepository
             .findRecent(
                 accountId = accountId,
-                limit = limit.coerceIn(1, 100),
+                limit = limit.coerceIn(1, MAX_LOG_PAGE_SIZE),
                 offset = offset.coerceAtLeast(0),
-                outcome = outcome?.uppercase()?.takeIf { it in LOG_OUTCOMES },
+                outcome = normalizeOutcome(outcome),
             )
             .map { readModel -> readModel.toResponse() }
+
+    @Transactional(readOnly = true)
+    fun findPage(accountId: Long, limit: Int, cursor: String?, outcome: String?): BattleLogPageResponse {
+        val pageSize = limit.coerceIn(1, MAX_LOG_PAGE_SIZE)
+        val rows = battleLogQueryRepository.findRecent(
+            accountId = accountId,
+            limit = pageSize + 1,
+            outcome = normalizeOutcome(outcome),
+            before = cursor?.let(::decodeCursor),
+        )
+        val page = rows.take(pageSize)
+        val nextCursor = if (rows.size > pageSize) {
+            val last = page.last().log
+            Base64.getUrlEncoder().withoutPadding().encodeToString("${last.createdAt}|${last.id}".toByteArray())
+        } else {
+            null
+        }
+        return BattleLogPageResponse(page.map { it.toResponse() }, nextCursor)
+    }
+
+    private fun decodeCursor(cursor: String): BattleLogBoundary {
+        try {
+            require(cursor.length in 1..100)
+            val value = String(Base64.getUrlDecoder().decode(cursor), Charsets.UTF_8)
+            val createdAt = Instant.parse(value.substringBefore('|'))
+            val logId = value.substringAfter('|', "").toLong()
+            require(logId > 0)
+            return BattleLogBoundary(createdAt, logId)
+        } catch (error: IllegalArgumentException) {
+            throw ApiException(ErrorCode.INVALID_REQUEST, INVALID_LOG_CURSOR, error)
+        } catch (error: DateTimeParseException) {
+            throw ApiException(ErrorCode.INVALID_REQUEST, INVALID_LOG_CURSOR, error)
+        }
+    }
+
+    private fun normalizeOutcome(outcome: String?): String? = outcome?.uppercase()?.takeIf { it in LOG_OUTCOMES }
 
     /**
      * 서울 시간 기준 일/주/월 Funds·전투 수와 모험맵·전투맵 총 전투 수·패배·무승부를 DB aggregate로 계산한다.
@@ -270,6 +310,8 @@ class BattleLogService(
         )
 
     private companion object {
+        const val MAX_LOG_PAGE_SIZE = 100
+        const val INVALID_LOG_CURSOR = "전투 로그 페이지 위치가 올바르지 않습니다."
         val LOG_OUTCOMES: Set<String> = setOf("VICTORY", "DEFEAT", "DRAW")
     }
 }

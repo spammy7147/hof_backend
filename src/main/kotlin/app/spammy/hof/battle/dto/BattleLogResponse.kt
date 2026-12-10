@@ -26,6 +26,11 @@ data class BattleLogResponse(
     val detailArchiveStatus: String = "NONE",
 )
 
+data class BattleLogPageResponse(
+    val logs: List<BattleLogResponse>,
+    val nextCursor: String?,
+)
+
 data class BattleLogHtmlResponse(
     val html: String?,
     val archiveStatus: String = "SUMMARY",

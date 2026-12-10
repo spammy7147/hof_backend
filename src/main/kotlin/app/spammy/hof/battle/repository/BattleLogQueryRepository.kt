@@ -19,6 +19,8 @@ data class BattleLogReadModel(
     val loots: List<BattleLogLootEntity>,
 )
 
+data class BattleLogBoundary(val createdAt: Instant, val logId: Long)
+
 /** 모험맵 또는 전투맵 한 곳의 총 전투 수와 패배/무승부 집계 결과다. */
 data class AdventureMapOutcomeStatsProjection(
     val mapCode: String,
@@ -72,19 +74,23 @@ class BattleLogQueryRepository(
         limit: Int,
         offset: Int = 0,
         outcome: String? = null,
+        before: BattleLogBoundary? = null,
     ): List<BattleLogReadModel> {
-        if (limit <= 0) return emptyList()
-
         val logIds = queryFactory
             .select(battleLogEntity.id)
             .from(battleLogEntity)
             .where(
                 battleLogEntity.account.id.eq(accountId),
                 outcome?.let(battleLogEntity.outcome::eq),
+                before?.let { boundary ->
+                    battleLogEntity.createdAt.lt(boundary.createdAt).or(
+                        battleLogEntity.createdAt.eq(boundary.createdAt).and(battleLogEntity.id.lt(boundary.logId)),
+                    )
+                },
             )
             .orderBy(battleLogEntity.createdAt.desc(), battleLogEntity.id.desc())
-            .offset(offset.coerceAtLeast(0).toLong())
-            .limit(limit.coerceAtMost(100).toLong())
+            .offset(offset.toLong())
+            .limit(limit.toLong())
             .fetch()
         if (logIds.isEmpty()) return emptyList()
 
