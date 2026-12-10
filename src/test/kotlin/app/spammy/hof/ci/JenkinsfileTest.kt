@@ -14,7 +14,7 @@ class JenkinsfileTest {
         listOf(
             "checkout scm",
             "zot-jenkins-credentials",
-            "202-key",
+            "hof-deploy-ssh",
             "registry.spammy.app",
             "./gradlew jib",
             "DEPLOY_HOST = '192.168.50.202'",

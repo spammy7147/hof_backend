@@ -14,7 +14,7 @@ pipeline {
         DEPLOY_HOST = '192.168.50.202'
         DEPLOY_USER = 'spammy'
         DEPLOY_DIR = '/docker/hof'
-        SSH_CREDENTIAL_ID = '202-key'
+        SSH_CREDENTIAL_ID = 'hof-deploy-ssh'
         SSH_KNOWN_HOSTS_FILE = "${WORKSPACE}/.jenkins/known_hosts"
         GRADLE_USER_HOME = '/home/jenkins/workspace/.gradle-cache/hof-backend'
     }
