@@ -1,49 +1,36 @@
 package app.spammy.hof.ci
 
 import java.nio.file.Path
-import java.nio.file.Files
-import java.util.concurrent.TimeUnit
 import kotlin.io.path.readText
 import kotlin.test.Test
-import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class JenkinsfileTest {
     private val source = Path.of("Jenkinsfile").readText()
 
     @Test
-    fun `Jenkins executes the same deployment entry point as the recovery tests`() {
-        assertTrue(source.contains("python3 -\" < scripts/deploy_backend.py"))
-        assertTrue(source.contains("command -v python3"))
-    }
-
-    @Test
-    fun `Jenkins forwards the existing credential and ingress contract`() {
+    fun `Jenkins pushes Jib image to Zot and deploys to 202 via Docker Compose`() {
         listOf(
-            "hof-spammy-fcm",
-            "REMOTE_FIREBASE_FILE",
-            "REMOTE_RELEASE_ENV_FILE",
-            "HOF_AUTH_ALLOWED_ORIGIN_PATTERNS",
-            "SERVER_FORWARD_HEADERS_STRATEGY",
+            "checkout scm",
+            "zot-jenkins-credentials",
+            "202-key",
+            "registry.spammy.app",
+            "./gradlew jib",
+            "DEPLOY_HOST = '192.168.50.202'",
+            "DEPLOY_DIR = '/docker/hof'",
             "StrictHostKeyChecking=yes",
+            "docker compose -f compose.backend.yml --env-file .env.backend pull",
+            "docker compose -f compose.backend.yml --env-file .env.backend up -d --wait",
         ).forEach { required -> assertTrue(source.contains(required), required) }
     }
 
     @Test
-    fun `deployment recovers failures through the production entry point`() {
-        val output = Files.createTempFile("hof-deployment-tests-", ".log")
-        try {
-            val process = ProcessBuilder("python3", "-B", "-m", "unittest", "discover", "-s", "scripts/tests", "-v")
-                .redirectErrorStream(true)
-                .redirectOutput(output.toFile())
-                .start()
-            if (!process.waitFor(180, TimeUnit.SECONDS)) {
-                process.destroyForcibly()
-                error("Deployment execution tests timed out: ${output.readText()}")
-            }
-            assertEquals(0, process.exitValue(), output.readText())
-        } finally {
-            Files.deleteIfExists(output)
-        }
+    fun `Jenkins no longer streams tar images or runs custom python replacement`() {
+        listOf(
+            "jibBuildTar",
+            "docker load",
+            "deploy_backend.py",
+        ).forEach { forbidden -> assertFalse(source.contains(forbidden), forbidden) }
     }
 }

@@ -5,7 +5,7 @@ plugins {
 	id("org.springframework.boot") version "4.1.0"
 	id("io.spring.dependency-management") version "1.1.7"
 	kotlin("plugin.jpa") version "2.3.21"
-	id("com.google.cloud.tools.jib") version "3.5.4"
+	id("com.google.cloud.tools.jib") version "3.5.5"
 }
 
 group = "app.spammy"
@@ -74,8 +74,8 @@ tasks.withType<Test> {
 	useJUnitPlatform()
 	// Show progress while process-restart checks run on slower CI agents.
 	testLogging.events("started", "passed", "skipped", "failed")
-	// JenkinsfileTest executes these files; changes must invalidate Gradle's test cache.
-	inputs.files("Jenkinsfile", fileTree("scripts") { include("**/*.py") })
+	// JenkinsfileTest inspects Jenkinsfile; changes must invalidate Gradle's test cache.
+	inputs.files("Jenkinsfile")
 		.withPathSensitivity(PathSensitivity.RELATIVE)
 	// 선택적 PostgreSQL 경합 검사의 실행/생략이 이전 DB 환경의 결과를 재사용하지 않게 한다.
 	inputs.property("postgresTestUrl", providers.environmentVariable("HOF_TEST_POSTGRES_URL").orElse(""))
@@ -101,7 +101,7 @@ tasks.register<JavaExec>("generateBattleMapSeed") {
 jib {
 	configurationName = "productionRuntimeClasspath"
 	from {
-		image = "eclipse-temurin:21-jre@sha256:7a65df4b22d2de92d4e04056e884f3b9122d70b21e2847fd66084278bd0ce037"
+		image = providers.gradleProperty("jibBaseImage").orElse("eclipse-temurin:21-jre-alpine").get()
 		platforms {
 			platform {
 				architecture = "amd64"
@@ -109,16 +109,21 @@ jib {
 			}
 		}
 	}
-	// CI supplies release identity only to jibBuildTar, preserving the test configuration cache.
-	to { image = "hof-backend:local" }
+	to {
+		image = providers.gradleProperty("jibImage").orElse("registry.spammy.app/hof-backend").get()
+	}
 	container {
+		format = com.google.cloud.tools.jib.api.buildplan.ImageFormat.OCI
 		mainClass = "app.spammy.hof.HofApplicationKt"
 		workingDirectory = "/app"
 		ports = listOf("8080")
-		environment = mapOf("JAVA_TOOL_OPTIONS" to "-Djdk.httpclient.keepalive.timeout=4")
-		labels = mapOf(
-			"org.opencontainers.image.revision" to "local",
-			"app.jenkins.build" to "local",
+		jvmFlags = listOf(
+			"-XX:+UseContainerSupport",
+			"-XX:MaxRAMPercentage=75.0",
+			"-Duser.timezone=Asia/Seoul",
 		)
+		// .env의 JAVA_TOOL_OPTIONS로 유휴 연결 만료 시간(초)을 재정의할 수 있게 유지한다.
+		environment = mapOf("JAVA_TOOL_OPTIONS" to "-Djdk.httpclient.keepalive.timeout=4")
+		creationTime.set("USE_CURRENT_TIMESTAMP")
 	}
 }

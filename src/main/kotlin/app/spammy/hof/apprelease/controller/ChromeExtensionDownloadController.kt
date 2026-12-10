@@ -1,42 +1,46 @@
 package app.spammy.hof.apprelease.controller
 
-import app.spammy.hof.apprelease.config.AppReleaseProperties
-import app.spammy.hof.common.error.ApiException
-import app.spammy.hof.common.error.ErrorCode
-import java.nio.file.Files
-import java.nio.file.NoSuchFileException
-import java.nio.file.Path
-import org.springframework.core.io.FileSystemResource
+import app.spammy.hof.apprelease.service.ChromeExtensionArtifact
+import app.spammy.hof.apprelease.service.ZotReleaseArtifactStore
+import org.springframework.core.io.InputStreamResource
 import org.springframework.core.io.Resource
 import org.springframework.http.ContentDisposition
 import org.springframework.http.HttpHeaders
 import org.springframework.http.MediaType
 import org.springframework.http.ResponseEntity
 import org.springframework.web.bind.annotation.GetMapping
+import org.springframework.web.bind.annotation.RequestMapping
+import org.springframework.web.bind.annotation.RequestMethod
 import org.springframework.web.bind.annotation.RestController
 
 @RestController
-class ChromeExtensionDownloadController(private val properties: AppReleaseProperties) {
+class ChromeExtensionDownloadController(
+    private val artifactStore: ZotReleaseArtifactStore,
+) {
     @GetMapping("/extension/lastest")
     fun downloadLatest(): ResponseEntity<Resource> {
-        val file = try {
-            val root = Path.of(properties.storageRoot).toRealPath()
-            // Resolve the atomically replaced link once, so an ongoing download keeps its version.
-            root.resolve("hof-chrome-extension-latest.zip").toRealPath().also {
-                if (it.parent != root || !Files.isRegularFile(it) || !it.fileName.toString().endsWith(".zip")) {
-                    throw notFound()
-                }
-            }
-        } catch (_: NoSuchFileException) {
-            throw notFound()
-        }
-        return ResponseEntity.ok()
-            .contentType(MediaType.parseMediaType("application/zip"))
-            .contentLength(Files.size(file))
-            .header(HttpHeaders.CACHE_CONTROL, "no-store")
-            .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment().filename(file.fileName.toString()).build().toString())
-            .body(FileSystemResource(file))
+        val artifact = artifactStore.resolveLatestChromeExtension()
+        val stream = artifactStore.openChromeExtensionBlob(artifact)
+        return headersFor(artifact).body(InputStreamResource(stream))
     }
 
-    private fun notFound() = ApiException(ErrorCode.RESOURCE_NOT_FOUND, "등록된 Chrome 확장 프로그램이 없습니다.")
+    @RequestMapping(path = ["/extension/lastest"], method = [RequestMethod.HEAD])
+    fun headLatest(): ResponseEntity<Void> {
+        val artifact = artifactStore.resolveLatestChromeExtension()
+        return headersFor(artifact).build()
+    }
+
+    private fun headersFor(artifact: ChromeExtensionArtifact): ResponseEntity.BodyBuilder =
+        ResponseEntity.ok()
+            .contentType(ZIP_MEDIA_TYPE)
+            .contentLength(artifact.fileSize)
+            .header(HttpHeaders.CACHE_CONTROL, "no-store")
+            .header(
+                HttpHeaders.CONTENT_DISPOSITION,
+                ContentDisposition.attachment().filename(artifact.fileName).build().toString(),
+            )
+
+    companion object {
+        private val ZIP_MEDIA_TYPE = MediaType.parseMediaType("application/zip")
+    }
 }

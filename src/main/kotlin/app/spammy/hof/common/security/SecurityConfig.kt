@@ -48,7 +48,7 @@ class SecurityConfig(
                         "/extension/lastest",
                     ).permitAll()
                     .requestMatchers(HttpMethod.HEAD, "/extension/lastest").permitAll()
-                    .requestMatchers("/actuator/health", "/error").permitAll()
+                    .requestMatchers("/actuator/health", "/actuator/health/**", "/error").permitAll()
                     .anyRequest().authenticated()
             }
             .oauth2ResourceServer { resourceServer ->

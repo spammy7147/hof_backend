@@ -27,10 +27,10 @@ class HttpExchangeLoggingFilter : OncePerRequestFilter() {
     private val log = LoggerFactory.getLogger(HttpExchangeLoggingFilter::class.java)
 
     /**
-     * health check와 SSE 스트림은 로깅 필터에서 제외한다.
+     * health check, SSE 스트림, 대용량 바이너리 다운로드는 본문 캐싱 로깅 필터에서 제외한다.
      */
     override fun shouldNotFilter(request: HttpServletRequest): Boolean =
-        request.requestURI == "/actuator/health" || request.isSseRequest()
+        request.isHealthCheckRequest() || request.isSseRequest() || request.isBinaryDownloadRequest()
 
     /**
      * 요청/응답 body를 캐싱해 처리 후 로그로 남긴다.
@@ -158,6 +158,13 @@ class HttpExchangeLoggingFilter : OncePerRequestFilter() {
         // ContentCachingResponseWrapper는 응답 본문을 끝까지 버퍼링하므로 SSE 스트림에는 쓰면 안 된다.
         return requestURI.endsWith("/events") || accept.contains(MediaType.TEXT_EVENT_STREAM_VALUE)
     }
+
+    private fun HttpServletRequest.isHealthCheckRequest(): Boolean =
+        requestURI == "/actuator/health" || requestURI.startsWith("/actuator/health/")
+
+    private fun HttpServletRequest.isBinaryDownloadRequest(): Boolean =
+        requestURI == "/extension/lastest" ||
+            (requestURI.startsWith("/api/app-releases/android/") && requestURI.endsWith("/download"))
 
     /** 로그인·갱신·로그아웃 payload는 필드 추가 여부와 무관하게 로그에서 완전히 제외한다. */
     private fun HttpServletRequest.isAuthenticationRequest(): Boolean =
