@@ -11,5 +11,8 @@ data class ErrorResponse(
     val message: String,
     val timestamp: Instant,
     @get:JsonInclude(JsonInclude.Include.NON_NULL)
-    val details: Map<String, Any>? = null,
+    val details: ApiErrorDetails? = null,
 )
+
+/** 에러 코드에 필요한 구조화된 API 응답 세부 정보다. */
+interface ApiErrorDetails

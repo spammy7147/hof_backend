@@ -193,12 +193,12 @@ class BattleLogService(
 
     private fun decodeCursor(cursor: String): BattleLogBoundary {
         try {
-            require(cursor.length in 1..100)
+            require(cursor.length in 1..MAX_LOG_CURSOR_LENGTH)
             val value = String(Base64.getUrlDecoder().decode(cursor), Charsets.UTF_8)
             val createdAt = Instant.parse(value.substringBefore('|'))
             val logId = value.substringAfter('|', "").toLong()
             require(logId > 0)
-            return BattleLogBoundary(createdAt, logId)
+            return BattleLogBoundary(createdAt = createdAt, logId = logId)
         } catch (error: IllegalArgumentException) {
             throw ApiException(ErrorCode.INVALID_REQUEST, INVALID_LOG_CURSOR, error)
         } catch (error: DateTimeParseException) {
@@ -311,6 +311,7 @@ class BattleLogService(
 
     private companion object {
         const val MAX_LOG_PAGE_SIZE = 100
+        const val MAX_LOG_CURSOR_LENGTH = 100
         const val INVALID_LOG_CURSOR = "전투 로그 페이지 위치가 올바르지 않습니다."
         val LOG_OUTCOMES: Set<String> = setOf("VICTORY", "DEFEAT", "DRAW")
     }

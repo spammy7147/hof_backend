@@ -10,6 +10,7 @@ import app.spammy.hof.character.repository.CharacterQueryRepository
 import app.spammy.hof.character.repository.CharacterRepository
 import app.spammy.hof.character.repository.CharacterOperationJobQueryRepository
 import app.spammy.hof.common.error.ApiException
+import app.spammy.hof.common.error.ApiErrorDetails
 import app.spammy.hof.common.error.ErrorCode
 import app.spammy.hof.common.time.TimeProvider
 import app.spammy.hof.party.repository.PartyPresetQueryRepository
@@ -37,7 +38,7 @@ class CharacterLifecycleTransaction(
         userConfirmed: Boolean,
         provisionalCharacterId: Long?,
     ) {
-        val character = owned(accountId, characterId)
+        val character = owned(accountId = accountId, characterId = characterId)
         if (character.hofCharacterId == newHofCharacterId) {
             val now = timeProvider.now()
             character.lifecycle = CharacterLifecycle.ACTIVE
@@ -48,7 +49,7 @@ class CharacterLifecycleTransaction(
             return
         }
         requireNoCharacterJob(accountId)
-        query.findByAccountIdAndHofCharacterId(accountId, newHofCharacterId)
+        query.findByAccountIdAndHofCharacterId(accountId = accountId, hofCharacterId = newHofCharacterId)
             ?.takeIf { it.id != character.id }
             ?.let { provisional ->
                 require(userConfirmed || provisional.id == provisionalCharacterId) {
@@ -56,7 +57,7 @@ class CharacterLifecycleTransaction(
                 }
                 if (reason == CharacterHofIdLinkReason.MANUAL_LINK) {
                     // owned()가 프리셋 저장과 같은 계정 행을 잠근 상태에서 확인한다.
-                    requireNoPresetReferences(accountId, provisional.id)
+                    requireNoPresetReferences(accountId = accountId, characterId = provisional.id)
                 }
                 character.rosterOrder = provisional.rosterOrder ?: character.rosterOrder
                 characters.delete(provisional)
@@ -120,22 +121,23 @@ class CharacterLifecycleTransaction(
     }
 
     private fun requireNoPresetReferences(accountId: Long, characterId: Long) {
-        val affectedPresets = presets.findReferencingCharacter(accountId, characterId)
+        val affectedPresets = presets.findReferencingCharacter(accountId = accountId, characterId = characterId)
             .map { PresetReference(id = it.id, name = it.name) }
         if (affectedPresets.isEmpty()) return
         val names = affectedPresets.joinToString(", ") { it.name }
         throw ApiException(
             ErrorCode.CHARACTER_LINK_PRESET_CONFLICT,
             "새 캐릭터를 사용하는 파티 프리셋을 수정한 뒤 다시 시도해 주세요. $names",
-            details = mapOf("affectedPresets" to affectedPresets),
+            details = PresetConflictDetails(affectedPresets),
         )
     }
 
     private fun owned(accountId: Long, characterId: Long) =
         accounts.findByIdForUpdate(accountId)?.let {
-            query.findByAccountIdAndIdForUpdate(accountId, characterId)
+            query.findByAccountIdAndIdForUpdate(accountId = accountId, characterId = characterId)
         }
             ?: throw ApiException(ErrorCode.RESOURCE_NOT_FOUND, "캐릭터를 찾지 못했습니다.")
 
     private data class PresetReference(val id: Long, val name: String)
+    private data class PresetConflictDetails(val affectedPresets: List<PresetReference>) : ApiErrorDetails
 }

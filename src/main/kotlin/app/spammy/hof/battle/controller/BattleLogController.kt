@@ -47,7 +47,9 @@ class BattleLogController(
         @RequestParam(defaultValue = "20") limit: Int,
         @RequestParam(required = false) cursor: String?,
         @RequestParam(required = false) outcome: String?,
-    ): BattleLogPageResponse = battleLogService.findPage(accountId, limit, cursor, outcome)
+    ): BattleLogPageResponse = battleLogService.findPage(
+        accountId = accountId, limit = limit, cursor = cursor, outcome = outcome,
+    )
 
     /**
      * 기간별 Funds와 모험맵 패배·무승부 집계를 반환한다.

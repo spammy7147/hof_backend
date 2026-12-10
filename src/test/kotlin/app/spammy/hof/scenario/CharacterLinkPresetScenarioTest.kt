@@ -14,9 +14,13 @@ import app.spammy.hof.character.repository.CharacterRepository
 import app.spammy.hof.party.dto.CreatePartyPresetRequest
 import app.spammy.hof.party.dto.PartyPresetMemberRequest
 import java.time.Instant
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.locks.LockSupport
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -26,6 +30,7 @@ import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
 import org.springframework.http.HttpHeaders
 import org.springframework.http.MediaType
+import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.test.context.ActiveProfiles
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get as httpGet
@@ -48,6 +53,7 @@ class CharacterLinkPresetScenarioTest(
     @Autowired private val patterns: CharacterPatternSlotCommandRepository,
     @Autowired private val tokens: JwtTokenService,
     @Autowired private val transaction: TransactionTemplate,
+    @Autowired private val jdbc: JdbcTemplate,
 ) {
     @Test
     fun `새 ID의 캐릭터를 프리셋에서 사용하면 연결 요청이 두 기록과 슬롯 전체를 보존한다`() {
@@ -109,7 +115,7 @@ class CharacterLinkPresetScenarioTest(
     @Test
     fun `같은 계정의 프리셋 저장 중 시작한 연결은 커밋된 슬롯을 지우지 않는다`() {
         val roster = roster("link-during-save")
-        val saveSubmitted = CountDownLatch(1)
+        val savingSession = CompletableFuture<Int>()
         val allowCommit = CountDownLatch(1)
         val workers = Executors.newFixedThreadPool(2)
 
@@ -117,17 +123,16 @@ class CharacterLinkPresetScenarioTest(
             val saved = workers.submit<JsonNode> {
                 requireNotNull(transaction.execute {
                     val preset = savePreset(roster, "동시 저장 파티", listOf("202" to 2))
-                    saveSubmitted.countDown()
+                    savingSession.complete(requireNotNull(jdbc.queryForObject("select session_id()", Int::class.java)))
                     check(allowCommit.await(10, SECONDS))
                     preset
                 })
             }
-            check(saveSubmitted.await(10, SECONDS))
-            val linkStarted = CountDownLatch(1)
+            val holderId = savingSession.get(10, SECONDS)
             val linked = workers.submit {
-                link(roster, linkStarted).andExpect(status().isConflict)
+                link(roster).andExpect(status().isConflict)
             }
-            check(linkStarted.await(10, SECONDS))
+            awaitBlockedLink(holderId, linked)
             allowCommit.countDown()
 
             val preset = saved.get(10, SECONDS)
@@ -139,6 +144,20 @@ class CharacterLinkPresetScenarioTest(
             allowCommit.countDown()
             workers.shutdownNow()
         }
+    }
+
+    private fun awaitBlockedLink(holderId: Int, linked: Future<*>) {
+        // H2가 기록한 blocker를 확인해야 HTTP 요청이 계정 행 잠금까지 도달했음을 알 수 있다.
+        val deadline = System.nanoTime() + SECONDS.toNanos(5)
+        while (System.nanoTime() < deadline && !linked.isDone) {
+            val blocked = jdbc.queryForObject(
+                "select count(*) from information_schema.sessions where blocker_id = ?", Int::class.java, holderId,
+            )
+            if (blocked == 1) return
+            LockSupport.parkNanos(MILLISECONDS.toNanos(10))
+        }
+        if (linked.isDone) linked.get()
+        error("연결 요청이 프리셋 저장의 계정 잠금에서 대기하지 않았습니다.")
     }
 
     private fun roster(login: String): Roster {
@@ -181,10 +200,9 @@ class CharacterLinkPresetScenarioTest(
         return mapper.readTree(response.contentAsByteArray)
     }
 
-    private fun link(roster: Roster, started: CountDownLatch? = null) = roster.post(
+    private fun link(roster: Roster) = roster.post(
         "/api/characters/identity/link",
         mapOf("characterId" to roster.missingId, "newHofCharacterId" to "202"),
-        started,
     )
 
     private inner class Roster(val authorization: String, val missingId: Long, val replacementId: Long) {
@@ -197,14 +215,10 @@ class CharacterLinkPresetScenarioTest(
             return mapper.readTree(response.contentAsByteArray)
         }
 
-        fun post(path: String, body: Any, started: CountDownLatch? = null) = mvc.perform(
+        fun post(path: String, body: Any) = mvc.perform(
             httpPost(path).header(HttpHeaders.AUTHORIZATION, authorization)
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(mapper.writeValueAsBytes(body))
-                .with { request ->
-                    started?.countDown()
-                    request
-                },
+                .content(mapper.writeValueAsBytes(body)),
         )
     }
 }
