@@ -97,8 +97,9 @@ class CraftingPageParser(
         } else parsedRefineOptions
         val additional = parseAdditionalMaterials(actionForm, domForm, mode)
         val pageText = clean(document.text())
+        val workStatus = if (mode == CraftingMode.WORKBASE) statusParser.parse(effectiveHtml).work else null
         val remaining = REMAINING_SECONDS.find(pageText)?.groupValues?.get(1)?.intNumber()
-            ?: if (mode == CraftingMode.WORKBASE) workRemainingSeconds(statusParser.parse(effectiveHtml).work) else null
+            ?: workStatus?.let(::workRemainingSeconds)
         val activeText = ACTIVE_JOB.find(pageText)?.value?.let(::clean)
         // WSend는 작업이 없어도 항상 있으므로 작업 존재의 증거로 사용하지 않는다.
         val activeJob = if (mode == CraftingMode.WORKBASE && (remaining != null || activeText != null)) {
@@ -131,6 +132,7 @@ class CraftingPageParser(
             categoryCandidateId = currentCategoryCandidateId,
             refineCountCandidateIds = refineOptions.second,
             timesADefaultCandidateId = refineOptions.first,
+            workbaseIdleObserved = workStatus.equals("Nothing", ignoreCase = true),
         )
     }
 

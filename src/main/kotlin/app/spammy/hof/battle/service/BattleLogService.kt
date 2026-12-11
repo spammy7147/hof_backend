@@ -19,6 +19,7 @@ import app.spammy.hof.battle.repository.BattleLogParticipantCommandRepository
 import app.spammy.hof.battle.repository.BattleLogQueryRepository
 import app.spammy.hof.battle.repository.BattleLogReadModel
 import app.spammy.hof.battle.repository.BattleLogRepository
+import app.spammy.hof.battle.repository.BattleLogSummaryProjection
 import app.spammy.hof.battle.repository.BattleMapQueryRepository
 import app.spammy.hof.character.entity.CharacterEntity
 import app.spammy.hof.common.time.TimeProvider
@@ -135,7 +136,7 @@ class BattleLogService(
         if (participants.isNotEmpty()) participantRepository.saveAll(participants)
         if (loots.isNotEmpty()) lootRepository.saveAll(loots)
 
-        return log.toResponse(participants = participants, loots = loots)
+        return log.toSummary().toResponse(participants, loots)
     }
 
     /** 원본 서버에 다시 요청하지 않고 현재 계정 소유의 보관본만 반환한다. */
@@ -269,58 +270,15 @@ class BattleLogService(
         )
     }
 
-    private fun BattleLogReadModel.toResponse(): BattleLogResponse =
-        BattleLogResponse(
-            id = log.id,
-            accountId = log.accountId,
-            categoryId = log.categoryIdSnapshot,
-            mapCode = log.mapCodeSnapshot,
-            mapName = log.mapNameSnapshot,
-            characterIds = participants.map { participant -> participant.hofCharacterIdSnapshot },
-            characterNames = participants.map { participant -> participant.characterNameSnapshot },
-            outcome = log.outcome,
-            title = log.title,
-            turns = log.turns,
-            funds = log.funds,
-            experience = log.experience,
-            loots = loots.map { loot -> BattleLootResponse(name = loot.rawText) },
-            quest = log.quest,
-            enemy = BattleSideResponse.from(
-                HofBattleSide(
-                    hpCurrent = log.enemyHpCurrent,
-                    hpMax = log.enemyHpMax,
-                    survivorsAlive = log.enemySurvivorsAlive,
-                    survivorsMax = log.enemySurvivorsMax,
-                    totalDamage = log.enemyTotalDamage,
-                    turnCurrent = log.enemyTurnCurrent,
-                    turnMax = log.enemyTurnMax,
-                ),
-            ),
-            ally = BattleSideResponse.from(
-                HofBattleSide(
-                    hpCurrent = log.allyHpCurrent,
-                    hpMax = log.allyHpMax,
-                    survivorsAlive = log.allySurvivorsAlive,
-                    survivorsMax = log.allySurvivorsMax,
-                    totalDamage = log.allyTotalDamage,
-                    turnCurrent = log.allyTurnCurrent,
-                    turnMax = log.allyTurnMax,
-                ),
-            ),
-            rawLogUrl = log.rawLogUrl,
-            createdAt = log.createdAt.toString(),
-            hasArchivedHtml = log.hasArchivedHtml,
-            detailArchiveStatus = log.detailArchiveStatus,
-        )
+    private fun BattleLogReadModel.toResponse(): BattleLogResponse = log.toResponse(participants, loots)
 
-    /** 정규화된 부모와 자식 행을 기존 앱 배열 응답 형태로 변환한다. */
-    private fun BattleLogEntity.toResponse(
+    private fun BattleLogSummaryProjection.toResponse(
         participants: List<BattleLogParticipantEntity>,
         loots: List<BattleLogLootEntity>,
     ): BattleLogResponse =
         BattleLogResponse(
             id = id,
-            accountId = account.id,
+            accountId = accountId,
             categoryId = categoryIdSnapshot,
             mapCode = mapCodeSnapshot,
             mapName = mapNameSnapshot,
@@ -357,9 +315,41 @@ class BattleLogService(
             ),
             rawLogUrl = rawLogUrl,
             createdAt = createdAt.toString(),
-            hasArchivedHtml = detailHtml != null || archivedHtml != null,
+            hasArchivedHtml = hasArchivedHtml,
             detailArchiveStatus = detailArchiveStatus,
         )
+
+    private fun BattleLogEntity.toSummary() = BattleLogSummaryProjection(
+        id = id,
+        accountId = account.id,
+        categoryIdSnapshot = categoryIdSnapshot,
+        mapCodeSnapshot = mapCodeSnapshot,
+        mapNameSnapshot = mapNameSnapshot,
+        outcome = outcome,
+        title = title,
+        turns = turns,
+        funds = funds,
+        experience = experience,
+        quest = quest,
+        enemyHpCurrent = enemyHpCurrent,
+        enemyHpMax = enemyHpMax,
+        enemySurvivorsAlive = enemySurvivorsAlive,
+        enemySurvivorsMax = enemySurvivorsMax,
+        enemyTotalDamage = enemyTotalDamage,
+        enemyTurnCurrent = enemyTurnCurrent,
+        enemyTurnMax = enemyTurnMax,
+        allyHpCurrent = allyHpCurrent,
+        allyHpMax = allyHpMax,
+        allySurvivorsAlive = allySurvivorsAlive,
+        allySurvivorsMax = allySurvivorsMax,
+        allyTotalDamage = allyTotalDamage,
+        allyTurnCurrent = allyTurnCurrent,
+        allyTurnMax = allyTurnMax,
+        rawLogUrl = rawLogUrl,
+        createdAt = createdAt,
+        hasArchivedHtml = detailHtml != null || archivedHtml != null,
+        detailArchiveStatus = detailArchiveStatus,
+    )
 
     private companion object {
         const val MAX_LOG_PAGE_SIZE = 100

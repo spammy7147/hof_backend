@@ -7,6 +7,7 @@ import app.spammy.hof.town.card.parser.CardPageParser
 import app.spammy.hof.town.common.model.*
 import app.spammy.hof.town.common.service.TownAuthenticatedExecutor
 import app.spammy.hof.town.common.service.TownLocationResolver
+import app.spammy.hof.town.common.service.TownOptionSelection
 import org.springframework.stereotype.Service
 
 @Service
@@ -110,9 +111,9 @@ class CardService(
             pageUrl = pageUrl,
             actionId = { html, finalUrl, page -> requireAction(parser.parseSoulEcho(html, finalUrl, page).actionId) },
             optionCandidateId = requestedCategory,
-            requiredOptionField = "type",
-            requiredFormSubmitField = "Create",
-            excludedActionFields = setOf("Create", "ItemNo", "item_no", "ItemT", "amount"),
+            requiredOptionField = SOUL_ECHO_CATEGORY_FIELD,
+            requiredFormSubmitField = SOUL_ECHO_FUSE_FIELD,
+            excludedActionFields = SOUL_ECHO_TRANSITION_EXCLUDED_FIELDS,
         ) { html, finalUrl, page ->
             val snapshot = parser.parseSoulEcho(html, finalUrl, page)
             if (snapshot.currentCategoryId != requestedCategory) {
@@ -122,18 +123,33 @@ class CardService(
         }
     }
 
-    fun fuseSoulEcho(accountId: Long, request: SoulEchoFuseRequest): SoulEchoResponse {
-        val pageUrl = resolveSoulEcho(accountId)
-        return executor.executeProjected(accountId, pageUrl, resolveAction = { html, finalUrl, page ->
+    fun fuseSoulEcho(accountId: Long, request: SoulEchoFuseRequest): SoulEchoResponse = executor.executeSelectedOptionProjected(
+        accountId = accountId,
+        pageUrl = resolveSoulEcho(accountId),
+        selection = TownOptionSelection(
+            candidateId = request.categoryCandidateId,
+            field = SOUL_ECHO_CATEGORY_FIELD,
+            submitField = SOUL_ECHO_FUSE_FIELD,
+            excludedActionFields = SOUL_ECHO_TRANSITION_EXCLUDED_FIELDS,
+            resolveFormId = { html, finalUrl, page ->
+                val snapshot = parser.parseSoulEcho(html, finalUrl, page)
+                if (snapshot.currentCategoryId == request.categoryCandidateId) null else requireAction(snapshot.actionId)
+            },
+        ),
+        resolveAction = { html, finalUrl, page ->
             val snapshot = parser.parseSoulEcho(html, finalUrl, page)
-            val recipe = snapshot.recipes.singleOrNull { it.id == request.recipeCandidateId && it.selectable }
-                ?: invalid("현재 융합할 수 없는 소울 에코 품목입니다.")
-            if (snapshot.currentCategoryId != request.categoryCandidateId || recipe.category != request.categoryCandidateId) {
+            if (snapshot.currentCategoryId != request.categoryCandidateId) {
                 invalid("현재 표시된 품목 분류의 소울 에코만 융합할 수 있습니다.")
             }
-            TownActionRequest(requireAction(snapshot.actionId), listOf(TownActionSelection(request.categoryCandidateId), TownActionSelection(request.recipeCandidateId)))
-        }) { html, finalUrl, result, page -> SoulEchoResponse.from(parser.parseSoulEcho(html, finalUrl, page, result)) }
-    }
+            val recipe = snapshot.recipes.singleOrNull {
+                it.id == request.recipeCandidateId && it.selectable && it.category == request.categoryCandidateId
+            } ?: invalid("현재 융합할 수 없는 소울 에코 품목입니다.")
+            TownActionRequest(
+                requireAction(snapshot.actionId),
+                listOf(TownActionSelection(request.categoryCandidateId), TownActionSelection(recipe.id)),
+            )
+        },
+    ) { html, finalUrl, result, page -> SoulEchoResponse.from(parser.parseSoulEcho(html, finalUrl, page, result)) }
 
     private fun url(feature: TownFeatureId) = locations.resolve(feature).url
     private fun resolveSoulEcho(accountId: Long): String = try { locations.resolve(TownFeatureId.SOUL_ECHO).url } catch (error: ApiException) {
@@ -170,5 +186,10 @@ class CardService(
     private fun selectedMax(max: Int, baseOwned: Int?, materialOwned: Int?) = minOf(max, baseOwned ?: max, materialOwned ?: max)
     private fun validateQuantity(quantity: Int, min: Int, max: Int) { if (quantity !in min..max) invalid("수량은 $min~$max 사이여야 합니다.") }
     private fun invalid(message: String): Nothing = throw ApiException(ErrorCode.INVALID_REQUEST, message)
-    private companion object { const val TOWN_URL = "https://hof.zerosic.com/index.php?menu=town" }
+    private companion object {
+        const val TOWN_URL = "https://hof.zerosic.com/index.php?menu=town"
+        const val SOUL_ECHO_CATEGORY_FIELD = "type"
+        const val SOUL_ECHO_FUSE_FIELD = "Create"
+        val SOUL_ECHO_TRANSITION_EXCLUDED_FIELDS = setOf(SOUL_ECHO_FUSE_FIELD, "ItemNo", "item_no", "ItemT", "amount")
+    }
 }

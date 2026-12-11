@@ -367,6 +367,60 @@ class TownContractScenarioTest(
     }
 
     @Test
+    fun `기본 화면에 없는 소울 에코 레시피를 선택 분류의 직접 응답에서 검증하고 한 번 융합한다`() {
+        fun soulEchoHtml(category: String, recipeId: String, nonce: String, result: String = "") = """
+            <html><body><div id="contents">
+              $result
+              <form method="post" action="?menu=soulecho">
+                <input type="hidden" name="nonce" value="$nonce">
+                <select name="type">
+                  <option value="weapon"${if (category == "weapon") " selected" else ""}>무기</option>
+                  <option value="armor"${if (category == "armor") " selected" else ""}>방어구</option>
+                </select>
+                <table><tr><td><input type="radio" name="ItemNo" value="$recipeId">$category 에코</td></tr></table>
+                <input type="submit" name="Create" value="융합">
+              </form>
+            </div></body></html>
+        """.trimIndent()
+
+        val requests = mutableListOf<String>()
+        hofGateway.routeTo { _, request, cookies ->
+            when {
+                request.method == HofHttpMethod.GET -> {
+                    requests += "default"
+                    HofHttpResponse(200, request.url, soulEchoHtml("weapon", "10", "default-view"), emptyMap())
+                }
+                "Create" !in request.formFields -> {
+                    requests += "select"
+                    assertEquals(mapOf("type" to "armor", "nonce" to "default-view"), request.formFields)
+                    HofHttpResponse(
+                        200, request.url, soulEchoHtml("armor", "20", "armor-view"), mapOf("PHPSESSID" to "armor-session"),
+                    )
+                }
+                else -> {
+                    requests += "fuse"
+                    assertEquals(
+                        mapOf("type" to "armor", "ItemNo" to "20", "Create" to "융합", "nonce" to "armor-view"),
+                        request.formFields,
+                    )
+                    assertEquals("armor-session", cookies["PHPSESSID"])
+                    HofHttpResponse(
+                        200, request.url, soulEchoHtml("armor", "20", "fused-view", """<div id="result">소울 에코 융합에 성공했습니다.</div>"""),
+                        emptyMap(),
+                    )
+                }
+            }
+        }
+
+        postAuthed("/api/town/cards/soul-echo", """{"categoryCandidateId":"type:armor","recipeCandidateId":"20"}""")
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.currentCategoryId").value("type:armor"))
+            .andExpect(jsonPath("$.result.status").value("SUCCESS"))
+
+        assertEquals(listOf("default", "select", "fuse"), requests)
+    }
+
+    @Test
     fun `콜로세움 교환소는 수량 하한이 있는 분류를 조회하고 허용 수량만 제출한다`() {
         fun shopHtml(category: String, result: String = "") = """
             <html><body><div id="contents">
@@ -422,6 +476,46 @@ class TownContractScenarioTest(
         trade(5).andExpect(status().isBadRequest)
         trade(4).andExpect(status().isOk)
         assertEquals(listOf("4"), submittedAmounts)
+    }
+
+    @Test
+    fun `작업장 결과 수령 뒤 작업 양식이 빠진 응답은 미확인 상태로 남긴다`() {
+        val idle = fixture("/fixtures/town/crafting/workbase.html")
+        val ready = idle.replace("Work : Nothing", "Work : 0:00")
+        val partial = """<html><body><div id="menu2">Work : Nothing Auction : Nothing</div></body></html>"""
+        var claims = 0
+        hofGateway.routeTo { _, request, _ ->
+            val html = if (request.method == HofHttpMethod.GET) ready else {
+                assertEquals(mapOf("WSend" to "제작 완료"), request.formFields)
+                claims++
+                partial
+            }
+            HofHttpResponse(200, request.url, html, emptyMap())
+        }
+
+        postAuthed("/api/town/crafting/workbase/complete")
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.result.status").value("UNKNOWN"))
+            .andExpect(jsonPath("$.result.refreshRequired").value(true))
+        assertEquals(1, claims)
+    }
+
+    @Test
+    fun `수령 가능한 작업이 작업장 양식을 유지한 채 종료되면 결과 수령을 확정한다`() {
+        val idle = fixture("/fixtures/town/crafting/workbase.html")
+        val ready = idle.replace("Work : Nothing", "Work : 0:00")
+        hofGateway.routeTo { _, request, _ ->
+            val html = if (request.method == HofHttpMethod.GET) ready else {
+                assertEquals(mapOf("WSend" to "제작 완료"), request.formFields)
+                idle
+            }
+            HofHttpResponse(200, request.url, html, emptyMap())
+        }
+
+        postAuthed("/api/town/crafting/workbase/complete")
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.result.status").value("SUCCESS"))
+            .andExpect(jsonPath("$.result.refreshRequired").value(false))
     }
 
     @Test

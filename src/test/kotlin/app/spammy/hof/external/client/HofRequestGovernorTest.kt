@@ -7,6 +7,7 @@ import app.spammy.hof.external.config.HofRequestProperties
 import app.spammy.hof.external.model.HofBinaryResponse
 import app.spammy.hof.external.model.HofHttpResponse
 import app.spammy.hof.external.model.HofRequestOrigin
+import java.io.IOException
 import java.time.Duration
 import java.time.Instant
 import java.util.Collections
@@ -22,6 +23,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class HofRequestGovernorTest {
@@ -611,37 +613,61 @@ class HofRequestGovernorTest {
     }
 
     @Test
-    fun `동시 요청과 예외 종료가 섞여도 요청 슬롯과 공유 상태가 일관되게 해제된다`() {
-        val now = AtomicReference(Instant.parse("2026-12-11T00:00:00Z"))
-        val clock = TimeProvider { now.get() }
+    fun `같은 계정의 경합 요청은 한 번에 하나씩 실행되고 통신 예외 뒤에도 대기 요청을 처리한다`() {
         val properties = HofRequestProperties(
             interactiveMinimumInterval = Duration.ZERO,
             automationMinimumInterval = Duration.ZERO,
         )
-        val governor = HofRequestGovernor(properties, clock) { }
-        val completed = AtomicInteger()
+        val governor = HofRequestGovernor(properties, TimeProvider { NOW }) { }
+        val inFlight = AtomicInteger()
+        val peakInFlight = AtomicInteger()
+        val firstEntered = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val contenders = LinkedBlockingQueue<Thread>()
+        val connectionFailure = IOException("fixture connection lost")
         val workers = Executors.newFixedThreadPool(4)
+
+        fun <T> observeRequest(action: () -> T): T {
+            val count = inFlight.incrementAndGet()
+            peakInFlight.accumulateAndGet(count) { peak, current -> maxOf(peak, current) }
+            return try {
+                action()
+            } finally {
+                inFlight.decrementAndGet()
+            }
+        }
+
         try {
-            val futures = (1..20).map { idx ->
-                workers.submit {
-                    if (idx % 4 == 0) {
-                        runCatching {
-                            governor.execute(42L, HofRequestOrigin.INTERACTIVE) {
-                                error("simulated failure")
-                            }
+            val first = workers.submit {
+                val failure = assertFailsWith<IOException> {
+                    governor.execute(ACCOUNT_A, HofRequestOrigin.INTERACTIVE) {
+                        observeRequest {
+                            firstEntered.countDown()
+                            assertTrue(releaseFirst.await(5, TimeUnit.SECONDS))
+                            throw connectionFailure
                         }
-                    } else {
-                        val response = governor.execute(42L, HofRequestOrigin.INTERACTIVE) {
-                            HofHttpResponse(200, "https://hof.zerosic.com", "ok", emptyMap())
-                        }
-                        assertEquals(200, response.statusCode)
                     }
-                    completed.incrementAndGet()
+                }
+                assertSame(connectionFailure, failure)
+            }
+            assertTrue(firstEntered.await(5, TimeUnit.SECONDS))
+            val waiting = List(3) {
+                workers.submit<HofHttpResponse> {
+                    contenders.put(Thread.currentThread())
+                    governor.execute(ACCOUNT_A, HofRequestOrigin.INTERACTIVE) { observeRequest { response(200) } }
                 }
             }
-            futures.forEach { it.get(5, TimeUnit.SECONDS) }
-            assertEquals(20, completed.get())
+            repeat(waiting.size) { awaitQueued(requireNotNull(contenders.poll(5, TimeUnit.SECONDS))) }
+            assertTrue(waiting.none { it.isDone })
+            assertEquals(1, inFlight.get())
+
+            releaseFirst.countDown()
+            first.get(5, TimeUnit.SECONDS)
+            assertEquals(listOf(200, 200, 200), waiting.map { it.get(5, TimeUnit.SECONDS).statusCode })
+            assertEquals(0, inFlight.get())
+            assertEquals(1, peakInFlight.get())
         } finally {
+            releaseFirst.countDown()
             workers.shutdown()
             check(workers.awaitTermination(5, TimeUnit.SECONDS))
         }

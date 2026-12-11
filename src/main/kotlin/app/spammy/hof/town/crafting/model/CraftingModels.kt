@@ -50,6 +50,7 @@ data class CraftingSnapshot(
     internal val categoryCandidateId: String?,
     internal val refineCountCandidateIds: Map<Int, String>,
     internal val timesADefaultCandidateId: String?,
+    internal val workbaseIdleObserved: Boolean,
 )
 
 const val NO_ADDITIONAL_MATERIAL = "NO_ADDITIONAL_MATERIAL"

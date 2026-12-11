@@ -254,37 +254,51 @@ class TownAuthenticatedExecutor(
         excludedActionFields: Set<String>,
         projector: (html: String, finalUrl: String, page: ParsedTownPage) -> T,
     ): T = withAccountActionFence(accountId) {
-        require(requiredOptionField.isNotBlank() && requiredFormSubmitField.isNotBlank())
-        require(excludedActionFields.isNotEmpty() && requiredFormSubmitField in excludedActionFields)
-        val context = authenticatedContext(accountId)
-        val current = executeAuthenticated(
-            context.account,
-            requestFactory.townPage(pageUrl, HofRequestOrigin.INTERACTIVE),
-            context.cookies,
+        val current = loadActionPage(accountId, pageUrl, HofRequestOrigin.INTERACTIVE)
+        val selected = selectOption(
+            current,
+            TownOptionSelection(optionCandidateId, requiredOptionField, requiredFormSubmitField, excludedActionFields, actionId),
         )
-        val currentPage = formParser.parse(current.body, current.finalUrl)
-        val formId = actionId(current.body, current.finalUrl, currentPage)
-        val guarded = actionGuard.guard(
-            currentPage,
-            TownActionRequest(formId, listOf(TownActionSelection(optionCandidateId))),
-        )
-        if (guarded.form.submitFields.singleOrNull()?.name != requiredFormSubmitField) {
+        timeHofStage(log, accountId, "town.projection") { projector(selected.html, selected.finalUrl, selected.page) }
+    }
+
+    /** 최신 분류 전환의 직접 응답에서 최종 행동을 선택하고 같은 작업권과 쿠키로 제출한다. */
+    internal fun <T> executeSelectedOptionProjected(
+        accountId: Long,
+        pageUrl: String,
+        selection: TownOptionSelection,
+        resolveAction: (String, String, ParsedTownPage) -> TownActionRequest,
+        projector: (String, String, app.spammy.hof.town.common.model.ParsedTownResult, ParsedTownPage) -> T,
+    ): T = withAccountActionFence(accountId) { AccountHofGateway.withCookieChain(accountId) {
+        val origin = HofRequestOrigin.INTERACTIVE
+        val selected = selectOption(loadActionPage(accountId, pageUrl, origin), selection)
+        submitProjected(selected, origin, resolveAction, projector, expectedSubmitField = selection.submitField)
+    } }
+
+    private fun selectOption(current: ContinuedObservedPage, selection: TownOptionSelection): ContinuedObservedPage {
+        require(selection.field.isNotBlank() && selection.submitField.isNotBlank() && selection.submitField in selection.excludedActionFields)
+        val formId = selection.resolveFormId(current.html, current.finalUrl, current.page) ?: return current
+        val form = current.page.forms.singleOrNull { it.actionId == formId }
+        if (form == null || form.submitFields.singleOrNull()?.name != selection.submitField) {
             throw ApiException(ErrorCode.INVALID_REQUEST, "현재 HOF 분류 양식이 변경되었습니다.")
         }
-        val option = guarded.form.candidates.singleOrNull { it.id == optionCandidateId }
-            ?.takeIf { it.inputName == requiredOptionField && it.selectionType == TownSelectionType.SELECT }
+        val option = form.candidates.singleOrNull { it.id == selection.candidateId }
+            ?.takeIf { it.inputName == selection.field && it.selectionType == TownSelectionType.SELECT }
             ?: throw ApiException(ErrorCode.INVALID_REQUEST, "현재 HOF에서 선택할 수 없는 분류입니다.")
         // hidden Create/refine 같은 관측된 action trigger도 기능별 denylist에 따라 전송하지 않는다.
-        val entries = guarded.form.hiddenFields.filterNot { it.name in excludedActionFields }.toMutableList().apply {
-            add(app.spammy.hof.external.model.HofFormField(option.inputName, option.inputValue))
-        }
+        val entries = form.hiddenFields.filterNot { it.name in selection.excludedActionFields || it.name == option.inputName } +
+            HofFormField(option.inputName, option.inputValue)
         val transitioned = executeAuthenticated(
-            context.account,
-            requestFactory.townForm(guarded.form.method, guarded.form.actionUrl, entries, HofRequestOrigin.INTERACTIVE),
-            context.cookies + current.setCookies,
+            current.account,
+            requestFactory.townForm(form.method, form.actionUrl, entries, HofRequestOrigin.INTERACTIVE),
+            current.cookies,
         )
-        val transitionedPage = formParser.parse(transitioned.body, transitioned.finalUrl)
-        timeHofStage(log, accountId, "town.projection") { projector(transitioned.body, transitioned.finalUrl, transitionedPage) }
+        return current.copy(
+            cookies = current.cookies + transitioned.setCookies,
+            html = transitioned.body,
+            finalUrl = transitioned.finalUrl,
+            page = formParser.parse(transitioned.body, transitioned.finalUrl),
+        )
     }
 
     /**
@@ -378,24 +392,48 @@ class TownAuthenticatedExecutor(
             page: ParsedTownPage,
         ) -> T,
     ): T = withAccountActionFence(accountId) { AccountHofGateway.withCookieChain(accountId) {
+        submitProjected(loadActionPage(accountId, pageUrl, origin), origin, resolveAction, projector)
+    } }
+
+    private fun loadActionPage(accountId: Long, pageUrl: String, origin: HofRequestOrigin): ContinuedObservedPage {
         val context = authenticatedContext(accountId)
         val current = executeAuthenticated(context.account, requestFactory.townPage(pageUrl, origin), context.cookies)
-        val currentPage = formParser.parse(current.body, current.finalUrl)
-        val guarded = actionGuard.guard(currentPage, resolveAction(current.body, current.finalUrl, currentPage))
-        val actionResponse = executeAuthenticated(
+        return ContinuedObservedPage(
             account = context.account,
+            cookies = context.cookies + current.setCookies,
+            html = current.body,
+            finalUrl = current.finalUrl,
+            page = formParser.parse(current.body, current.finalUrl),
+        )
+    }
+
+    private fun <T> submitProjected(
+        current: ContinuedObservedPage,
+        origin: HofRequestOrigin,
+        resolveAction: (String, String, ParsedTownPage) -> TownActionRequest,
+        projector: (String, String, app.spammy.hof.town.common.model.ParsedTownResult, ParsedTownPage) -> T,
+        expectedSubmitField: String? = null,
+    ): T {
+        val guarded = actionGuard.guard(current.page, resolveAction(current.html, current.finalUrl, current.page))
+        if (expectedSubmitField != null && guarded.form.submitFields.singleOrNull()?.name != expectedSubmitField) {
+            throw ApiException(ErrorCode.INVALID_REQUEST, "현재 HOF 작업 양식이 변경되었습니다.")
+        }
+        val actionResponse = executeAuthenticated(
+            account = current.account,
             request = requestFactory.townForm(
                 method = guarded.form.method,
                 actionUrl = guarded.form.actionUrl,
                 formEntries = guarded.formEntries,
                 origin = origin,
             ),
-            cookies = context.cookies + current.setCookies,
+            cookies = current.cookies,
         )
         val result = resultParser.parse(actionResponse.body)
         val page = formParser.parse(actionResponse.body, actionResponse.finalUrl)
-        timeHofStage(log, accountId, "town.projection") { projector(actionResponse.body, actionResponse.finalUrl, result, page) }
-    } }
+        return timeHofStage(log, current.account.id, "town.projection") {
+            projector(actionResponse.body, actionResponse.finalUrl, result, page)
+        }
+    }
 
     /**
      * action 응답이 원래 화면을 포함하지 않는 HOF 기능을 위해, 같은 계정 fence 안에서 최신 GET을 최대 한 번 보충한다.
@@ -1547,6 +1585,14 @@ class TownRequestContinuation internal constructor(
 data class TownProjectedObservation<T>(
     val value: T,
     val continuation: TownObservedPageContinuation,
+)
+
+internal class TownOptionSelection(
+    val candidateId: String,
+    val field: String,
+    val submitField: String,
+    val excludedActionFields: Set<String>,
+    val resolveFormId: (html: String, finalUrl: String, page: ParsedTownPage) -> String?,
 )
 
 class TownObservedPageContinuation internal constructor(

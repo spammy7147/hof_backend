@@ -9,6 +9,8 @@ import org.jsoup.nodes.Node
 import org.jsoup.nodes.TextNode
 import org.springframework.stereotype.Component
 
+private val WHITESPACE_REGEX = Regex("\\s+")
+
 @Component
 class HofResultParser {
     fun parse(html: String): ParsedTownResult {
@@ -66,7 +68,7 @@ class HofResultParser {
         val lines = mutableListOf<String>()
         val buffer = StringBuilder()
         fun flush() {
-            val normalized = buffer.toString().replace(Regex("\\s+"), " ").trim()
+            val normalized = buffer.toString().replace(WHITESPACE_REGEX, " ").trim()
             buffer.clear()
             if (normalized.isNotEmpty()) lines += normalized
         }
@@ -105,8 +107,8 @@ class HofResultParser {
 
     private fun cleanText(value: String): String {
         val normalized = value
-        .replace(Regex("\\s+"), " ")
-        .trim()
+            .replace(WHITESPACE_REGEX, " ")
+            .trim()
         val safe = when {
             SENSITIVE_TRANSPORT_MARKER.containsMatchIn(normalized) -> "민감 정보 비공개"
             AUCTION_PARTICIPANT_MARKER.containsMatchIn(normalized) -> "옥션 결과(참여자 정보 비공개)"

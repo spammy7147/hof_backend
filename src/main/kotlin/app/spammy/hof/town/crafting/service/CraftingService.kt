@@ -54,22 +54,35 @@ class CraftingService(
         accountId, CraftingMode.WORKBASE, request.candidateId, request.categoryCandidateId, request.quantity,
     )
 
-    fun completeWorkbase(accountId: Long): CraftingResponse = executor.executeProjected(
-        accountId = accountId,
-        pageUrl = url(CraftingMode.WORKBASE),
-        resolveAction = { html, finalUrl, page ->
-            val snapshot = parser.parse(CraftingMode.WORKBASE, html, finalUrl, page)
-            val actionId = snapshot.completionActionId ?: invalid("현재 수령할 수 있는 작업장 제작 결과가 없습니다.")
-            TownActionRequest(actionId)
-        },
-    ) { html, finalUrl, result, page ->
-        val parsedResult = resultParser.parseWithBareFallback(html, result, CRAFTING_RESULT_SIGNAL, CRAFTING_RESULT_NOISE)
-        val after = parser.parse(CraftingMode.WORKBASE, html, finalUrl, page, parsedResult)
-        val response = CraftingResponse.from(after)
-        if (response.result?.status == "UNKNOWN" && after.activeJob == null && after.completionActionId == null) {
-            response.copy(result = TownActionResultResponse("SUCCESS", listOf("작업장 제작 결과를 수령했습니다."), emptyList(), refreshRequired = false))
-        } else {
-            response
+    fun completeWorkbase(accountId: Long): CraftingResponse {
+        val pageUrl = url(CraftingMode.WORKBASE)
+        var resultWasReady = false
+        return executor.executeProjected(
+            accountId = accountId,
+            pageUrl = pageUrl,
+            resolveAction = { html, finalUrl, page ->
+                val snapshot = parser.parse(CraftingMode.WORKBASE, html, finalUrl, page)
+                val actionId = snapshot.completionActionId ?: invalid("현재 수령할 수 있는 작업장 제작 결과가 없습니다.")
+                resultWasReady = snapshot.activeJob?.remainingSeconds == 0
+                TownActionRequest(actionId)
+            },
+        ) { html, finalUrl, result, page ->
+            val parsedResult = resultParser.parseWithBareFallback(html, result, CRAFTING_RESULT_SIGNAL, CRAFTING_RESULT_NOISE)
+            val observedResult = TownActionResultResponse.from(parsedResult)
+            val after = parser.parse(CraftingMode.WORKBASE, html, finalUrl, page)
+            val workbaseVerified = finalUrl == pageUrl && after.actionId != null && after.completionActionId != null
+            val receiptMessage = parsedResult.messages.firstOrNull(WORKBASE_RECEIPT::containsMatchIn)
+            val readyJobCleared = resultWasReady && after.workbaseIdleObserved && after.activeJob == null
+            val completionResult = when {
+                observedResult.status == "FAILURE" -> observedResult
+                workbaseVerified && (receiptMessage != null || readyJobCleared) -> observedResult.copy(
+                    status = "SUCCESS",
+                    messages = listOf(receiptMessage ?: "작업장 제작 결과를 수령했습니다."),
+                    refreshRequired = false,
+                )
+                else -> TownActionResultResponse("UNKNOWN", emptyList(), emptyList())
+            }
+            CraftingResponse.from(after).copy(result = completionResult)
         }
     }
 
@@ -316,6 +329,7 @@ class CraftingService(
     private fun invalid(message: String): Nothing = throw ApiException(ErrorCode.INVALID_REQUEST, message)
 
     private companion object {
+        val WORKBASE_RECEIPT = Regex("제작\\s*결과(?:를|가)?\\s*(?:수령했습니다|받았습니다)")
         val CRAFTING_RESULT_SIGNAL = Regex("제작|제련|완성|획득|수령|시작|성공|실패|완료|부족|불가능|없습니다|소멸|파괴|강화|지불", RegexOption.IGNORE_CASE)
         val CRAFTING_RESULT_NOISE = Regex("제작공방|제련공방|장로대장간|재봉실|작업장|목록|선택해|주의사항", RegexOption.IGNORE_CASE)
     }
