@@ -1,0 +1,326 @@
+package app.spammy.hof.scenario
+
+import app.spammy.hof.account.repository.AccountQueryRepository
+import app.spammy.hof.auth.dto.TokenResponse
+import app.spammy.hof.common.time.TimeProvider
+import app.spammy.hof.external.client.HofGateway
+import app.spammy.hof.external.model.HofHttpMethod
+import app.spammy.hof.external.model.HofHttpResponse
+import app.spammy.hof.external.model.HofRequest
+import app.spammy.hof.town.common.service.AccountHofMutationFence
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets.UTF_8
+import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit.MILLISECONDS
+import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.LockSupport
+import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import org.junit.jupiter.api.Test
+import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.boot.test.context.TestConfiguration
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
+import org.springframework.context.annotation.Bean
+import org.springframework.context.annotation.Primary
+import org.springframework.http.HttpHeaders
+import org.springframework.http.MediaType
+import org.springframework.mock.web.MockHttpServletResponse
+import org.springframework.test.context.ActiveProfiles
+import org.springframework.test.web.servlet.MockMvc
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get as httpGet
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
+import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
+import org.springframework.transaction.support.TransactionTemplate
+import tools.jackson.databind.JsonNode
+import tools.jackson.databind.ObjectMapper
+
+@SpringBootTest
+@ActiveProfiles("test")
+@AutoConfigureMockMvc
+class HomeRosterObservationScenarioTest(
+    @Autowired private val mvc: MockMvc,
+    @Autowired private val mapper: ObjectMapper,
+    @Autowired private val gateway: HomeGateway,
+    @Autowired private val mutationFence: AccountHofMutationFence,
+    @Autowired private val clock: RequestClock,
+    @Autowired private val accounts: AccountQueryRepository,
+    @Autowired private val transaction: TransactionTemplate,
+) {
+    @Test
+    fun `홈 상태는 계정 변경 잠금이 풀리기 전에 반환되고 명단은 이어서 반영된다`() {
+        val session = login("home-roster-fence")
+        val home = Home(characterId = "202", funds = 54321, time = 987)
+        gateway.homes[session.accountId] = home
+
+        val requestedAt = withAccountChange(session.accountId) { workers ->
+            val status = workers.submit<MockHttpServletResponse> { session.get("/api/status") }
+            check(home.requested.await(5, SECONDS))
+
+            val body = read(status.get(3, SECONDS))
+            assertEquals(54321L, body["funds"].asLong())
+            assertEquals(987, body["timeCurrent"].asInt())
+            assertEquals(true, body["characterRosterObservationPending"].asBoolean())
+            assertEquals(true, read(session.get("/api/status/roster-observation"))["pending"].asBoolean())
+            assertEquals(listOf("101"), session.activeRoster())
+            assertEquals(1, home.calls.get())
+            assertNotNull(body["characterRosterObservationRequestedAt"].asString())
+        }
+
+        val completion = session.awaitRosterObservation()
+        assertEquals(requestedAt, observedStatus(completion)["characterRosterObservedAt"].asString())
+        assertEquals(listOf("202"), session.activeRoster())
+        assertEquals(1, home.calls.get())
+    }
+
+    @Test
+    fun `뒤늦은 응답과 중복 관측은 최신 명단을 되돌리지 않고 다른 계정은 먼저 반영된다`() {
+        val first = login("home-roster-order")
+        val second = login("home-roster-other-account")
+        val earlier = Instant.now().plusSeconds(1)
+        val later = earlier.plusSeconds(1)
+        val sendOlderResponse = CountDownLatch(1)
+        val older = Home(characterId = "202", funds = 202, time = 202, release = sendOlderResponse)
+        val newer = Home(characterId = "303", funds = 303, time = 303)
+        val otherAccount = Home(characterId = "404", funds = 404, time = 404)
+        gateway.homes[first.accountId] = older
+        gateway.homes[second.accountId] = otherAccount
+
+        withAccountChange(first.accountId) { workers ->
+            val oldStatus = workers.submit<MockHttpServletResponse> { first.fetchAt(earlier) }
+            try {
+                check(older.requested.await(5, SECONDS))
+                gateway.homes[first.accountId] = newer
+                first.fetchAt(later)
+            } finally {
+                sendOlderResponse.countDown()
+            }
+            oldStatus.get(5, SECONDS)
+
+            second.get("/api/status")
+            second.awaitRosterObservation()
+            assertEquals(listOf("404"), second.activeRoster())
+            assertEquals(listOf("101"), first.activeRoster())
+        }
+
+        val appliedAt = observedStatus(first.awaitRosterObservation())["characterRosterObservedAt"].asString()
+        assertEquals(listOf("303"), first.activeRoster())
+        assertEquals(setOf("101", "303"), first.allRoster())
+
+        val stale = Home(characterId = "505", funds = 505, time = 505)
+        gateway.homes[first.accountId] = stale
+        first.fetchAt(earlier)
+        assertEquals(appliedAt, observedStatus(first.awaitRosterObservation())["characterRosterObservedAt"].asString())
+        first.fetchAt(later)
+        assertEquals(appliedAt, observedStatus(first.awaitRosterObservation())["characterRosterObservedAt"].asString())
+        assertEquals(listOf("303"), first.activeRoster())
+        assertEquals(setOf("101", "303"), first.allRoster())
+        assertEquals(1, older.calls.get())
+        assertEquals(1, newer.calls.get())
+        assertEquals(1, otherAccount.calls.get())
+        assertEquals(2, stale.calls.get())
+    }
+
+    @Test
+    fun `명단 저장 실패 뒤에도 홈 상태와 기존 명단을 읽고 다음 정상 홈으로 복구한다`() {
+        val session = login("home-roster-retry")
+        val loginWatermark = observedStatus(session.get("/api/characters"))["characterRosterObservedAt"].asString()
+        val invalid = Home(characterId = "9".repeat(51), funds = 900, time = 999)
+        gateway.homes[session.accountId] = invalid
+        assertEquals(900L, read(session.get("/api/status"))["funds"].asLong())
+        assertEquals(loginWatermark, observedStatus(session.awaitRosterObservation())["characterRosterObservedAt"].asString())
+        assertEquals(listOf("101"), session.activeRoster())
+
+        val valid = Home(characterId = "606", funds = 600, time = 666)
+        gateway.homes[session.accountId] = valid
+        val requestedAt = read(session.get("/api/status"))["characterRosterObservationRequestedAt"].asString()
+        assertEquals(requestedAt, observedStatus(session.awaitRosterObservation())["characterRosterObservedAt"].asString())
+        assertEquals(listOf("606"), session.activeRoster())
+        assertEquals(1, invalid.calls.get())
+        assertEquals(1, valid.calls.get())
+    }
+
+    @Test
+    fun `계정 데이터베이스 잠금 중에도 다른 계정의 명단 반영이 이어진다`() {
+        val first = login("home-roster-row-lock")
+        val second = login("home-roster-free-row")
+        gateway.homes[first.accountId] = Home(characterId = "222", funds = 222, time = 222)
+        gateway.homes[second.accountId] = Home(characterId = "444", funds = 444, time = 444)
+        val holdingRow = CountDownLatch(1)
+        val releaseRow = CountDownLatch(1)
+        val databaseWorker = Executors.newSingleThreadExecutor()
+        try {
+            withAccountChange(first.accountId) {
+                first.get("/api/status")
+                databaseWorker.submit {
+                    transaction.executeWithoutResult {
+                        requireNotNull(accounts.findByIdForUpdate(first.accountId))
+                        holdingRow.countDown()
+                        check(releaseRow.await(10, SECONDS))
+                    }
+                }
+                check(holdingRow.await(5, SECONDS))
+            }
+
+            // 먼저 제출된 관측이 데이터베이스 잠금을 시도할 수 있는 동안 잠금을 쥔다.
+            LockSupport.parkNanos(MILLISECONDS.toNanos(250))
+            second.get("/api/status")
+            second.awaitRosterObservation(timeoutMillis = 1_200)
+            assertEquals(listOf("444"), second.activeRoster())
+            assertEquals(true, read(first.get("/api/status/roster-observation"))["pending"].asBoolean())
+        } finally {
+            releaseRow.countDown()
+            databaseWorker.shutdown()
+            check(databaseWorker.awaitTermination(5, SECONDS))
+        }
+
+        first.awaitRosterObservation()
+        assertEquals(listOf("222"), first.activeRoster())
+    }
+
+    @Test
+    fun `마지막 앱 로그아웃 뒤 보류 명단을 반영하지 않고 새 로그인에서는 다시 관측한다`() {
+        val loginId = "home-roster-logout"
+        val session = login(loginId)
+        val oldHome = Home(characterId = "707", funds = 700, time = 777)
+        gateway.homes[session.accountId] = oldHome
+
+        withAccountChange(session.accountId) {
+            assertEquals(true, read(session.get("/api/status"))["characterRosterObservationPending"].asBoolean())
+            session.logout()
+        }
+
+        session.awaitRosterObservation()
+        assertEquals(setOf("101"), session.allRoster())
+        val next = login(loginId)
+        val newHome = Home(characterId = "808", funds = 800, time = 888)
+        gateway.homes[next.accountId] = newHome
+        next.get("/api/status")
+        next.awaitRosterObservation()
+        assertEquals(listOf("808"), next.activeRoster())
+        assertEquals(setOf("101", "808"), next.allRoster())
+        assertEquals(1, oldHome.calls.get())
+        assertEquals(1, newHome.calls.get())
+    }
+
+    private fun <T> withAccountChange(accountId: Long, scenario: (ExecutorService) -> T): T {
+        val acquired = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val workers = Executors.newFixedThreadPool(2)
+        val mutation = workers.submit {
+            mutationFence.execute(accountId) {
+                acquired.countDown()
+                check(release.await(10, SECONDS))
+            }
+        }
+        return try {
+            check(acquired.await(5, SECONDS))
+            scenario(workers)
+        } finally {
+            release.countDown()
+            workers.shutdown()
+            mutation.get(5, SECONDS)
+            check(workers.awaitTermination(10, SECONDS))
+        }
+    }
+
+    private fun login(loginId: String): Session {
+        val response = mvc.perform(
+            post("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
+                .content("""{"loginId":"$loginId","password":"fixture","clientType":"NATIVE"}"""),
+        ).andExpect(status().isOk).andReturn().response
+        val tokens = mapper.readValue(response.contentAsByteArray, TokenResponse::class.java)
+        return Session(gateway.accounts.getValue(loginId), tokens)
+    }
+
+    private fun read(response: MockHttpServletResponse): JsonNode = mapper.readTree(response.contentAsByteArray)
+
+    private fun observedStatus(response: MockHttpServletResponse): JsonNode =
+        mapper.readTree(URLDecoder.decode(requireNotNull(response.getHeader("X-HOF-Observed-Status")), UTF_8))
+
+    private inner class Session(val accountId: Long, private val tokens: TokenResponse) {
+        fun get(path: String): MockHttpServletResponse = mvc.perform(
+            httpGet(path).header(HttpHeaders.AUTHORIZATION, "Bearer ${tokens.accessToken}"),
+        ).andExpect(status().isOk).andReturn().response
+
+        fun fetchAt(requestedAt: Instant): MockHttpServletResponse = clock.at(requestedAt) { get("/api/status") }
+
+        fun activeRoster(): List<String> = read(get("/api/characters?lifecycle=ACTIVE"))
+            .asSequence().map { it["hofCharacterId"].asString() }.toList()
+
+        fun allRoster(): Set<String> = read(get("/api/characters"))
+            .asSequence().map { it["hofCharacterId"].asString() }.toSet()
+
+        fun logout() {
+            mvc.perform(
+                post("/api/auth/logout").contentType(MediaType.APPLICATION_JSON)
+                    .content(mapper.writeValueAsBytes(mapOf("refreshToken" to tokens.refreshToken))),
+            ).andExpect(status().isNoContent)
+        }
+
+        fun awaitRosterObservation(timeoutMillis: Long = 5_000): MockHttpServletResponse {
+            val deadline = System.nanoTime() + MILLISECONDS.toNanos(timeoutMillis)
+            do {
+                val response = get("/api/status/roster-observation")
+                if (!read(response)["pending"].asBoolean()) return response
+                LockSupport.parkNanos(MILLISECONDS.toNanos(20))
+            } while (System.nanoTime() < deadline)
+            error("홈 캐릭터 명단 관측이 끝나지 않았습니다.")
+        }
+    }
+
+    class Home(val characterId: String, val funds: Int, val time: Int, val release: CountDownLatch? = null) {
+        val requested = CountDownLatch(1)
+        val calls = AtomicInteger()
+
+        fun response(url: String, cookies: Map<String, String> = emptyMap()) = HofHttpResponse(
+            200,
+            url,
+            """<div id="menu2"><div><span>테스트 유저</span><span>Funds: $$funds</span>
+                <span>Time: $time / 3000</span><span>Work: 없음</span><span>Auction: 없음</span></div></div>
+                <a href="?char=$characterId">캐릭터 $characterId</a>""",
+            cookies,
+        )
+    }
+
+    class HomeGateway : HofGateway {
+        val homes = ConcurrentHashMap<Long, Home>()
+        val accounts = ConcurrentHashMap<String, Long>()
+
+        override fun execute(accountId: Long, request: HofRequest, cookies: Map<String, String>): HofHttpResponse {
+            if (request.method == HofHttpMethod.POST && "Login" in request.formFields) {
+                accounts[request.formFields.getValue("id")] = accountId
+                return Home(characterId = "101", funds = 123, time = 456).response(request.url, mapOf("NO" to "42"))
+            }
+            check(request.method == HofHttpMethod.GET)
+            if (cookies.isEmpty()) return HofHttpResponse(200, request.url, "", mapOf("PHPSESSID" to "fixture"))
+            val home = homes.getValue(accountId)
+            home.calls.incrementAndGet()
+            home.requested.countDown()
+            home.release?.let { check(it.await(10, SECONDS)) }
+            return home.response(request.url)
+        }
+    }
+
+    class RequestClock : TimeProvider {
+        private val requestTime = ThreadLocal<Instant>()
+
+        override fun now(): Instant = requestTime.get() ?: Instant.now()
+
+        fun <T> at(instant: Instant, action: () -> T): T {
+            requestTime.set(instant)
+            return try { action() } finally { requestTime.remove() }
+        }
+    }
+
+    @TestConfiguration(proxyBeanMethods = false)
+    class Config {
+        @Bean @Primary fun homeGateway() = HomeGateway()
+        @Bean @Primary fun requestClock() = RequestClock()
+    }
+}

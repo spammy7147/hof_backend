@@ -36,7 +36,7 @@ class CharacterRosterObservationService(
         }
     }
 
-    private fun isHofHome(value: String): Boolean = runCatching { URI(value).normalize() }
+    internal fun isHofHome(value: String): Boolean = runCatching { URI(value).normalize() }
         .getOrNull()
         ?.let { uri ->
             uri.scheme.equals(HOF_SCHEME, ignoreCase = true) &&

@@ -1,6 +1,7 @@
 package app.spammy.hof.town.common.service
 
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import app.spammy.hof.external.client.timeHofStage
 import org.slf4j.LoggerFactory
@@ -35,6 +36,20 @@ class AccountHofMutationFence {
             } finally {
                 state.revision += 1
             }
+        }
+    }
+
+    /** 선행 변경을 기다리지 않는다. action의 null은 잠금 대기 중, true는 실제 반영을 뜻한다. */
+    fun tryExecuteChange(accountId: Long, action: () -> Boolean?): Boolean {
+        val state = state(accountId)
+        // 시간 제한이 있는 tryLock은 이미 줄을 선 변경 요청의 순서를 지킨다.
+        if (!state.lock.tryLock(0, TimeUnit.MILLISECONDS)) return false
+        try {
+            val changed = timeHofStage(log, accountId, "fence.held", action) ?: return false
+            if (changed) state.revision += 1
+            return true
+        } finally {
+            state.lock.unlock()
         }
     }
 

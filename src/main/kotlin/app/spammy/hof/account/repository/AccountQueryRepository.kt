@@ -4,6 +4,8 @@ import app.spammy.hof.account.entity.HofAccountEntity
 import app.spammy.hof.account.entity.QHofAccountEntity.hofAccountEntity
 import com.querydsl.jpa.impl.JPAQueryFactory
 import jakarta.persistence.LockModeType
+import org.hibernate.Timeouts.SKIP_LOCKED_MILLI
+import org.hibernate.jpa.SpecHints.HINT_SPEC_LOCK_TIMEOUT
 import org.springframework.stereotype.Repository
 
 @Repository
@@ -24,12 +26,14 @@ class AccountQueryRepository(
      *
      * 아직 잠글 자식 행이 없는 최초 요청도 계정 부모 행에서 직렬화할 수 있다. 호출자는 이 잠금을
      * 획득한 뒤 자식 존재 여부를 다시 확인해야 중복 생성 경쟁을 피할 수 있다.
+     * skipLocked는 잠긴 부모를 기다리지 않고 현재 조회에서 건너뛴다.
      */
-    fun findByIdForUpdate(id: Long): HofAccountEntity? =
+    fun findByIdForUpdate(id: Long, skipLocked: Boolean = false): HofAccountEntity? =
         queryFactory
             .selectFrom(hofAccountEntity)
             .where(hofAccountEntity.id.eq(id))
             .setLockMode(LockModeType.PESSIMISTIC_WRITE)
+            .also { if (skipLocked) it.setHint(HINT_SPEC_LOCK_TIMEOUT, SKIP_LOCKED_MILLI) }
             .fetchOne()
 
     /**

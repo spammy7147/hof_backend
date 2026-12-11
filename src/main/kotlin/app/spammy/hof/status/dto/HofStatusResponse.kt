@@ -17,4 +17,8 @@ data class HofStatusResponse(
     val synchronizedCharacterCount: Int,
     val characterSyncRequired: Boolean,
     val observedAt: Instant,
+    val characterRosterObservationPending: Boolean = false,
+    val characterRosterObservationRequestedAt: Instant? = null,
 )
+
+data class HofRosterObservationProgress(val pending: Boolean)
