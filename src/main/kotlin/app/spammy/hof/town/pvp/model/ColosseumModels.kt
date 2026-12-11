@@ -51,6 +51,7 @@ data class ColosseumShopRow(
     internal val minQuantity: Int = 1,
     internal val maxQuantity: Int? = null,
     internal val itemT: String? = null,
+    val imageUrl: String? = null,
 )
 
 data class ColosseumShopSnapshot(

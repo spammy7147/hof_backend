@@ -68,18 +68,32 @@ class ColosseumParser {
             val option = select?.select("option")?.singleOrNull { it.attr("value") == candidate.inputValue } ?: return@mapNotNull null
             ColosseumShopCategory(candidate.id, clean(option.text()).take(MAX_TEXT), option.hasAttr("selected") || select.`val`() == option.attr("value"))
         }
-        val itemTByCandidate = if (form != null && dom != null) strictItemTByCandidate(form, dom) else emptyMap()
-        val amount = dom?.select("input[name=amount]")?.singleOrNull()
-        val minQuantity = amount?.attr("min")?.toIntOrNull()?.coerceAtLeast(1) ?: 1
-        val maxQuantity = amount?.attr("max")?.toIntOrNull()?.takeIf { it >= minQuantity } ?: MAX_TRADE_QUANTITY
+        val itemControls = dom?.select("input[type=radio][name]:not([disabled])")
+            ?.filter { it.closest("form") === dom }
+            ?.groupBy { it.attr("name") to it.attr("value").trim().ifBlank { "on" } }.orEmpty()
+        val amount = dom?.select("input[name=amount]:not([disabled])")?.singleOrNull()
+        val formMin = amount?.attr("min")?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+        val formMax = amount?.attr("max")?.toIntOrNull()
         val items = form?.rows.orEmpty().mapIndexedNotNull { index, row ->
             val label = clean(row.label)
             if (label.isBlank() || HEADER.matches(label) || row.candidate?.selectionType == TownSelectionType.SELECT) return@mapIndexedNotNull null
             val candidate = row.candidate?.takeIf { it.selectionType == TownSelectionType.RADIO }
-            val itemT = candidate?.let(itemTByCandidate::get)
-            ColosseumShopRow(candidate?.id ?: "display-$index", label.replace(PRICE_PREFIX, "").trim().take(MAX_TEXT), candidate != null && itemT != null, label.take(MAX_TEXT),
-                PRICE.find(label)?.groupValues?.get(1)?.replace(",", "")?.toLongOrNull(), OWNED.find(label)?.groupValues?.get(1)?.replace(",", "")?.toIntOrNull(),
-                minQuantity, candidate?.let { maxQuantity }, itemT)
+            val control = candidate?.let { itemControls[it.inputName to it.inputValue]?.singleOrNull() }
+            val itemT = control?.let(::strictItemT)
+            val minQuantity = maxOf(formMin, candidate?.minQuantity ?: 1)
+            val maxQuantity = candidate?.let { listOfNotNull(formMax, it.maxQuantity).minOrNull() ?: MAX_TRADE_QUANTITY }
+            ColosseumShopRow(
+                id = candidate?.id ?: "display-$index",
+                label = label.replace(PRICE_PREFIX, "").trim().take(MAX_TEXT),
+                selectable = itemT != null && maxQuantity != null && minQuantity <= maxQuantity,
+                detail = label.take(MAX_TEXT),
+                cost = PRICE.find(label)?.groupValues?.get(1)?.replace(",", "")?.toLongOrNull(),
+                owned = OWNED.find(label)?.groupValues?.get(1)?.replace(",", "")?.toIntOrNull(),
+                minQuantity = minQuantity,
+                maxQuantity = maxQuantity,
+                itemT = itemT,
+                imageUrl = control?.let(::shopImageUrl),
+            )
         }.distinctBy(ColosseumShopRow::id).take(MAX_SHOP_ITEMS)
         val currencies = doc.select("body *").map { clean(it.ownText()) }.filter { OWNED_CURRENCY.containsMatchIn(it) }.mapNotNull { text -> CURRENCY.matchEntire(text)?.let { match -> clean(match.groupValues[1]).take(MAX_TEXT).takeIf { CURRENCY_LABEL.containsMatchIn(it) }?.let { ColosseumCurrency(it, match.groupValues[2].boundedInt()) } } }.distinctBy(ColosseumCurrency::label).take(MAX_CURRENCIES)
         return ColosseumShopSnapshot(categories, categories.firstOrNull(ColosseumShopCategory::current)?.id, items, currencies, result, form?.actionId, categoryField)
@@ -141,15 +155,25 @@ class ColosseumParser {
         return radios.isNotEmpty() && radios.map { it.attr("name") }.distinct().size == 1 && selects.size == 1 &&
             listOf("ItemT", "list_type", "amount").all { name -> form.select("input[name=${css(name)}]").count { it.closest("form") === form && !it.hasAttr("disabled") } == 1 }
     }
-    private fun strictItemTByCandidate(form: ParsedTownForm, domForm: Element): Map<ParsedTownCandidate, String> =
-        form.candidates.filter { it.selectionType == TownSelectionType.RADIO }.mapNotNull { candidate ->
-            val control = domForm.select("input[name=${css(candidate.inputName)}]").filter {
-                it.closest("form") === domForm && it.attr("value").trim().ifBlank { "on" } == candidate.inputValue
-            }.singleOrNull() ?: return@mapNotNull null
-            val values = listOf(control.attr("onclick"), control.closest("tr")?.attr("onclick").orEmpty())
-                .flatMap { source -> ITEM_T_ASSIGNMENT.findAll(source).map { it.groupValues[3] }.toList() }.distinct()
-            candidate to (values.singleOrNull() ?: return@mapNotNull null)
-        }.toMap()
+    private fun strictItemT(control: Element): String? =
+        listOf(control.attr("onclick"), control.closest("tr")?.attr("onclick").orEmpty())
+            .flatMap { source -> ITEM_T_ASSIGNMENT.findAll(source).map { it.groupValues[3] }.toList() }
+            .distinct().singleOrNull()
+
+    private fun shopImageUrl(control: Element): String? {
+        val row = control.closest("tr")
+        val owner = row?.takeIf { it.select("input[type=radio]").singleOrNull() === control }
+            ?: control.closest("td, li, label") ?: control.parent()
+        return owner?.select("img[src]")?.firstNotNullOfOrNull { image ->
+            val url = image.absUrl("src").takeIf { it.length <= MAX_URL } ?: return@firstNotNullOfOrNull null
+            val uri = runCatching { URI(url).normalize() }.getOrNull() ?: return@firstNotNullOfOrNull null
+            uri.takeIf {
+                it.scheme == "https" && it.host.equals("hof.zerosic.com", ignoreCase = true) &&
+                    it.userInfo == null && it.port in setOf(-1, 443) && it.fragment == null &&
+                    it.path.startsWith("/image/")
+            }?.toASCIIString()
+        }
+    }
     private fun String.boundedInt(max: Int = Int.MAX_VALUE) = replace(",", "").toLongOrNull()?.takeIf { it in 0..max.toLong() }?.toInt()
     private fun String.boundedLong() = replace(",", "").toBigIntegerOrNull()?.takeIf { it.signum() >= 0 && it.bitLength() <= 63 }?.toLong()
     private companion object {

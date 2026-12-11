@@ -157,7 +157,8 @@ class ColosseumService(
             if (request.quantity !in row.minQuantity..max) invalid("현재 HOF가 허용하는 수량을 입력해 주세요.")
             val categoryId = snapshot.currentCategoryId ?: invalid("현재 교환 분류를 확인하지 못했습니다.")
             val category = form.candidates.singleOrNull { it.id == categoryId } ?: invalid("현재 교환 분류 계약을 확인하지 못했습니다.")
-            TownActionRequest(snapshot.actionId ?: invalid("현재 교환 양식을 찾지 못했습니다."), listOf(TownActionSelection(candidate.id))) to mapOf(
+            val selectionQuantity = if (candidate.quantityFieldName == null) 1 else request.quantity
+            TownActionRequest(form.actionId, listOf(TownActionSelection(candidate.id, selectionQuantity))) to mapOf(
                 "ItemT" to (row.itemT ?: invalid("현재 품목의 HOF ItemT 계약을 확인하지 못했습니다.")),
                 "list_type" to category.inputValue,
                 "amount" to request.quantity.toString(),

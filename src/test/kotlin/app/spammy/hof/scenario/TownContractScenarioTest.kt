@@ -301,30 +301,39 @@ class TownContractScenarioTest(
     }
 
     @Test
-    fun `소울 에코 API는 categoryCandidateId로 분류 전환을 지원하고 생략 시 기본 분류를 반환한다`() {
-        fun soulEchoHtml(selected: String, recipeName: String) = """
+    fun `소울 에코 조회는 기본 분류와 선택 가능한 원본 분류별 레시피를 반환한다`() {
+        val categories = mapOf("weapon" to "무기", "armor" to "방어구", "special:card" to "특수 카드")
+        fun soulEchoHtml(selected: String) = """
             <html><body><div id="contents">
+              <select name="type"><option value="unrelated" selected>별도 검색</option></select>
               <form method="post" action="?menu=soulecho">
                 <select name="type">
-                  <option value="weapon"${if (selected == "weapon") " selected" else ""}>무기</option>
-                  <option value="armor"${if (selected == "armor") " selected" else ""}>방어구</option>
+                  ${categories.entries.joinToString("") { (value, label) ->
+                      """<option value="$value"${if (selected == value) " selected" else ""}>$label</option>"""
+                  }}
+                  <optgroup label="미개방" disabled><option value="locked">잠긴 분류</option></optgroup>
                 </select>
                 <table>
-                  <tr><td><input type="radio" name="ItemNo" value="10"> $recipeName / $ 500</td></tr>
+                  ${if (selected == "special:card") "" else """
+                    <tr><td><input type="radio" name="ItemNo" value="10"> ${categories.getValue(selected)} 에코 / $ 500</td></tr>
+                    <tr><td><input type="radio" name="ItemNo" value="11"> ${categories.getValue(selected)} 에코 / $ 500</td></tr>
+                  """}
                 </table>
                 <input type="submit" name="Create" value="융합">
               </form>
             </div></body></html>
         """.trimIndent()
 
+        val transitions = mutableListOf<String>()
         hofGateway.routeTo { _, req, _ ->
             when {
                 req.method == HofHttpMethod.GET && req.url.contains("menu=soulecho") ->
-                    HofHttpResponse(200, req.url, soulEchoHtml("weapon", "에코 블레이드"), emptyMap())
+                    HofHttpResponse(200, req.url, soulEchoHtml("weapon"), emptyMap())
                 req.method == HofHttpMethod.POST && req.url.contains("menu=soulecho") -> {
-                    assertEquals("armor", req.formFields["type"])
-                    assertEquals(false, "Create" in req.formFields)
-                    HofHttpResponse(200, req.url, soulEchoHtml("armor", "에코 아머"), emptyMap())
+                    assertEquals(setOf("type"), req.formFields.keys)
+                    val category = req.formFields.getValue("type")
+                    transitions += category
+                    HofHttpResponse(200, req.url, soulEchoHtml(category), emptyMap())
                 }
                 else -> error("unexpected soul echo request: ${req.method} ${req.url} ${req.formFields}")
             }
@@ -333,12 +342,86 @@ class TownContractScenarioTest(
         getAuthed("/api/town/cards/soul-echo")
             .andExpect(status().isOk)
             .andExpect(jsonPath("$.currentCategoryId").value("type:weapon"))
-            .andExpect(jsonPath("$.recipes[0].label").value("에코 블레이드 / $ 500"))
+            .andExpect(jsonPath("$.categories.length()").value(3))
+            .andExpect(jsonPath("$.categories[0].id").value("type:weapon"))
+            .andExpect(jsonPath("$.categories[1].id").value("type:armor"))
+            .andExpect(jsonPath("$.categories[2].id").value("type:special:card"))
 
         getAuthed("/api/town/cards/soul-echo?categoryCandidateId=type:armor")
             .andExpect(status().isOk)
             .andExpect(jsonPath("$.currentCategoryId").value("type:armor"))
-            .andExpect(jsonPath("$.recipes[0].label").value("에코 아머 / $ 500"))
+            .andExpect(jsonPath("$.recipes.length()").value(2))
+            .andExpect(jsonPath("$.recipes[0].id").value("10"))
+            .andExpect(jsonPath("$.recipes[1].id").value("11"))
+            .andExpect(jsonPath("$.recipes[0].category").value("type:armor"))
+            .andExpect(jsonPath("$.recipes[0].label").value("방어구 에코 / $ 500"))
+
+        getAuthed("/api/town/cards/soul-echo?categoryCandidateId=type:special:card")
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.currentCategoryId").value("type:special:card"))
+            .andExpect(jsonPath("$.recipes").isEmpty())
+
+        getAuthed("/api/town/cards/soul-echo?categoryCandidateId=type:locked")
+            .andExpect(status().isBadRequest)
+        assertEquals(listOf("armor", "special:card"), transitions)
+    }
+
+    @Test
+    fun `콜로세움 교환소는 수량 하한이 있는 분류를 조회하고 허용 수량만 제출한다`() {
+        fun shopHtml(category: String, result: String = "") = """
+            <html><body><div id="contents">
+              <h3>콜로세움 교환소</h3>
+              $result
+              <form method="post" action="?menu=rankshop">
+                <select name="type">
+                  <option value="item"${if (category == "item") " selected" else ""}>아이템</option>
+                  <option value="armor"${if (category == "armor") " selected" else ""}>방어구</option>
+                </select>
+                <table><tr><td><img src="/image/icon/potion.png"></td><td>
+                  <input type="radio" name="item_no" value="10" onclick="document.getElementById('ItemT').value='item_10'">
+                  $ 100 검투사 교환품
+                  <input type="number" name="amount" min="2" max="4" value="2">
+                </td></tr></table>
+                <input type="hidden" id="ItemT" name="ItemT" value="">
+                <input type="hidden" name="list_type" value="$category">
+                <input type="submit" name="Create" value="교환">
+              </form>
+            </div></body></html>
+        """.trimIndent()
+        var category = "item"
+        val submittedAmounts = mutableListOf<String>()
+        hofGateway.routeTo { _, request, _ ->
+            val html = when {
+                request.method == HofHttpMethod.GET -> shopHtml(category)
+                "Create" !in request.formFields -> {
+                    assertEquals(mapOf("type" to "armor"), request.formFields)
+                    category = "armor"
+                    shopHtml(category)
+                }
+                else -> {
+                    assertEquals("item_10", request.formFields["ItemT"])
+                    assertEquals("armor", request.formFields["list_type"])
+                    submittedAmounts += request.formFields.getValue("amount")
+                    shopHtml(category, "<p>교환에 성공했습니다.</p>")
+                }
+            }
+            HofHttpResponse(200, request.url, html, emptyMap())
+        }
+
+        getAuthed("/api/town/pvp/colosseum-shop?categoryCandidateId=type:armor")
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.currentCategoryId").value("type:armor"))
+            .andExpect(jsonPath("$.items[0].imageUrl").value("https://hof.zerosic.com/image/icon/potion.png"))
+            .andExpect(jsonPath("$.items[0].minQuantity").value(2))
+            .andExpect(jsonPath("$.items[0].maxQuantity").value(4))
+
+        val path = "/api/town/pvp/colosseum-shop/trade"
+        fun trade(quantity: Int) =
+            postAuthed(path, """{"candidateId":"10","categoryCandidateId":"type:armor","quantity":$quantity}""")
+        trade(1).andExpect(status().isBadRequest)
+        trade(5).andExpect(status().isBadRequest)
+        trade(4).andExpect(status().isOk)
+        assertEquals(listOf("4"), submittedAmounts)
     }
 
     @Test

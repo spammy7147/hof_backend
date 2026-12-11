@@ -8,6 +8,7 @@ import app.spammy.hof.town.common.model.ParsedTownForm
 import app.spammy.hof.town.common.model.ParsedTownPage
 import app.spammy.hof.town.common.model.ParsedTownResult
 import app.spammy.hof.town.common.model.ParsedTownResultItem
+import app.spammy.hof.town.common.model.TownSelectionType
 import org.jsoup.nodes.Element
 import org.jsoup.nodes.Node
 import org.jsoup.nodes.TextNode
@@ -64,14 +65,17 @@ class CardPageParser {
     fun parseSoulEcho(html: String, finalUrl: String, page: ParsedTownPage, result: ParsedTownResult? = null): SoulEchoSnapshot {
         val document = HofHtmlParser.parse(html, finalUrl)
         val form = actionForm(page, setOf("Create"), setOf("ItemNo", "type"))
-        val recipeRows = form?.rows.orEmpty().filter { it.candidate?.inputName != "type" }
-        val candidateByLabel = recipeRows.associate { clean(it.label) to it.candidate }
-        val selectedOption = document.selectFirst("select[name=type] option[selected]")
-            ?: document.selectFirst("select[name=type] option")
-        val currentCategoryId = selectedOption?.attr("value")?.takeIf(String::isNotBlank)?.let { "type:$it" }
+        val categoryOptions = form?.candidates.orEmpty().filter {
+            it.selectionType == TownSelectionType.SELECT && it.inputName == "type"
+        }
+        val categories = categoryOptions.map { SoulEchoCategory(it.id, clean(it.label)) }
+        val currentCategoryId = categoryOptions.singleOrNull { it.selected }?.id
+        val recipeRows = form?.rows.orEmpty().filter { row ->
+            row.candidate?.let { it.inputName == "ItemNo" && it.selectionType == TownSelectionType.RADIO } ?: true
+        }
         val recipes = recipeRows.mapIndexed { index, row ->
             val label = clean(row.label)
-            val candidate = candidateByLabel[label]
+            val candidate = row.candidate
             SoulEchoRecipe(
                 id = candidate?.id ?: "display-$index", label = label, selectable = candidate != null,
                 category = currentCategoryId,
@@ -88,9 +92,6 @@ class CardPageParser {
         val history = sectionLines(document, Regex("최근.*(?:이력|결과)|History", RegexOption.IGNORE_CASE))
             .filter { HISTORY_SIGNAL.containsMatchIn(it) }
             .map { SoulEchoHistory(it, !FAILURE.containsMatchIn(it)) }
-        val categories = document.select("select[name=type] option:not([disabled])")
-            .filter { it.attr("value").isNotBlank() }
-            .map { SoulEchoCategory("type:${it.attr("value")}", clean(it.text())) }
         return SoulEchoSnapshot(form?.actionId, categories, recipes, currentCategoryId, owned, history, structuredResult(html, result, SOUL_RESULT))
     }
 

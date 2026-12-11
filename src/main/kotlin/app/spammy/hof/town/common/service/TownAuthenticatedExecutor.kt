@@ -311,27 +311,25 @@ class TownAuthenticatedExecutor(
         if (optionField.isBlank() || submitField.isBlank() || optionField.length > 80 || submitField.length > 80) {
             throw ApiException(ErrorCode.INVALID_REQUEST, "현재 HOF 분류 양식을 안전하게 확인하지 못했습니다.")
         }
-        val guarded = actionGuard.guard(
-            currentPage,
-            TownActionRequest(actionId, listOf(TownActionSelection(optionCandidateId))),
-        )
-        if (guarded.form.submitFields.singleOrNull()?.name != submitField || submitField !in excludedActionFields) {
+        val form = currentPage.forms.singleOrNull { it.actionId == actionId }
+            ?: throw ApiException(ErrorCode.INVALID_REQUEST, "현재 HOF 분류 양식을 찾지 못했습니다.")
+        if (form.submitFields.singleOrNull()?.name != submitField || submitField !in excludedActionFields) {
             throw ApiException(ErrorCode.INVALID_REQUEST, "현재 HOF 분류 양식이 변경되었습니다.")
         }
-        val option = guarded.form.candidates.singleOrNull { it.id == optionCandidateId }
+        val option = form.candidates.singleOrNull { it.id == optionCandidateId }
             ?.takeIf { it.inputName == optionField && it.selectionType == TownSelectionType.SELECT }
             ?: throw ApiException(ErrorCode.INVALID_REQUEST, "현재 HOF에서 선택할 수 없는 분류입니다.")
-        val categoryFields = guarded.form.candidates.filter { it.selectionType == TownSelectionType.SELECT }
+        val categoryFields = form.candidates.filter { it.selectionType == TownSelectionType.SELECT }
             .map { it.inputName }.distinct()
         if (categoryFields != listOf(optionField)) {
             throw ApiException(ErrorCode.INVALID_REQUEST, "현재 HOF 분류 선택란을 하나로 확인하지 못했습니다.")
         }
-        val entries = guarded.form.hiddenFields.filterNot { it.name in excludedActionFields }.toMutableList().apply {
+        val entries = form.hiddenFields.filterNot { it.name in excludedActionFields }.toMutableList().apply {
             add(HofFormField(option.inputName, option.inputValue))
         }
         val transitioned = executeAuthenticated(
             context.account,
-            requestFactory.townForm(guarded.form.method, guarded.form.actionUrl, entries, HofRequestOrigin.INTERACTIVE),
+            requestFactory.townForm(form.method, form.actionUrl, entries, HofRequestOrigin.INTERACTIVE),
             context.cookies + current.setCookies,
         )
         val transitionedPage = formParser.parse(transitioned.body, transitioned.finalUrl)

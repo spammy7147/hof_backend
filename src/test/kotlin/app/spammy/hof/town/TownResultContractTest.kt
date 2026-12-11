@@ -10,9 +10,6 @@ import app.spammy.hof.town.pvp.dto.ColosseumShopResponse
 import app.spammy.hof.town.pvp.parser.ColosseumParser
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
-import kotlin.test.assertNotEquals
-import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class TownResultContractTest {
@@ -106,7 +103,7 @@ class TownResultContractTest {
     }
 
     @Test
-    fun `콜로세움 교환소 응답은 파싱된 minQuantity와 maxQuantity를 노출한다`() {
+    fun `콜로세움 교환소 응답은 품목별 수량 제한과 원본 아이콘을 보존한다`() {
         val url = "https://hof.zerosic.com/index.php?menu=rankshop"
         val html = """
             <html><body>
@@ -118,6 +115,16 @@ class TownResultContractTest {
                 </select>
                 <table>
                   <tr><td><input type="radio" name="item_no" value="10" onclick="document.getElementById('ItemT').value='item_10'"> $ 100 검투사 포션 x 3</td></tr>
+                  <tr><td><img src="./image/icon/armor.png"></td><td>
+                    <input type="radio" name="item_no" value="20" onclick="document.getElementById('ItemT').value='item_20'">
+                    $ 300 검투사 갑옷
+                    <input type="number" name="rowQuantity" min="3" max="7">
+                  </td></tr>
+                  <tr><td><img src="https://example.com/foreign.png"></td><td>
+                    <input type="radio" name="item_no" value="30" onclick="document.getElementById('ItemT').value='item_30'">
+                    $ 400 검투사 투구
+                    <input type="number" name="otherRowQuantity" min="1" max="80">
+                  </td></tr>
                 </table>
                 <input type="hidden" id="ItemT" name="ItemT" value="">
                 <input type="hidden" name="list_type" value="item">
@@ -127,12 +134,10 @@ class TownResultContractTest {
             </body></html>
         """.trimIndent()
         val response = ColosseumShopResponse.from(colosseumParser.parseShop(html, url, formParser.parse(html, url)))
-        val item = response.items.single()
-        assertNotNull(item)
-        assertEquals(2, item.minQuantity)
-        assertEquals(50, item.maxQuantity)
-        assertNotEquals(0, item.minQuantity)
-        assertFalse(!item.selectable)
+        assertEquals(listOf("10", "20", "30"), response.items.map { it.id })
+        assertEquals(listOf(2 to 50, 3 to 7, 2 to 50), response.items.map { it.minQuantity to it.maxQuantity })
+        assertEquals(listOf(null, "https://hof.zerosic.com/image/icon/armor.png", null), response.items.map { it.imageUrl })
+        assertTrue(response.items.all { it.selectable })
     }
 
     private fun fixture(path: String): String =
