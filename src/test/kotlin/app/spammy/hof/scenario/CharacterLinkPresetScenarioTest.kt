@@ -26,27 +26,17 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
-import org.springframework.boot.test.context.SpringBootTest
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
 import org.springframework.http.HttpHeaders
 import org.springframework.http.MediaType
 import org.springframework.jdbc.core.JdbcTemplate
-import org.springframework.test.context.ActiveProfiles
-import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get as httpGet
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post as httpPost
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import org.springframework.transaction.support.TransactionTemplate
 import tools.jackson.databind.JsonNode
-import tools.jackson.databind.ObjectMapper
 
-@SpringBootTest
-@ActiveProfiles("test")
-@AutoConfigureMockMvc
 class CharacterLinkPresetScenarioTest(
-    @Autowired private val mvc: MockMvc,
-    @Autowired private val mapper: ObjectMapper,
     @Autowired private val accounts: HofAccountRepository,
     @Autowired private val characters: CharacterRepository,
     @Autowired private val histories: CharacterHofIdHistoryRepository,
@@ -54,7 +44,7 @@ class CharacterLinkPresetScenarioTest(
     @Autowired private val tokens: JwtTokenService,
     @Autowired private val transaction: TransactionTemplate,
     @Autowired private val jdbc: JdbcTemplate,
-) {
+) : ScenarioTestSupport() {
     @Test
     fun `새 ID의 캐릭터를 프리셋에서 사용하면 연결 요청이 두 기록과 슬롯 전체를 보존한다`() {
         val roster = roster("link-conflict")

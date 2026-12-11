@@ -6,13 +6,11 @@ import app.spammy.hof.auth.dto.TokenResponse
 import app.spammy.hof.captcha.entity.CaptchaChallengeEntity
 import app.spammy.hof.captcha.repository.CaptchaChallengeRepository
 import app.spammy.hof.captcha.service.CaptchaPassStatusRefresher
-import app.spammy.hof.captcha.service.CaptchaPassValidObservedEvent
+import app.spammy.hof.character.entity.CharacterSyncFailureEntity
 import app.spammy.hof.character.entity.CharacterSyncJobEntity
 import app.spammy.hof.character.entity.CharacterSyncJobStatus
-import app.spammy.hof.character.entity.CharacterSyncFailureEntity
 import app.spammy.hof.character.repository.CharacterSyncFailureCommandRepository
 import app.spammy.hof.character.repository.CharacterSyncJobRepository
-import app.spammy.hof.common.time.TimeProvider
 import app.spammy.hof.external.client.HofGateway
 import app.spammy.hof.external.model.HofHttpMethod
 import app.spammy.hof.external.model.HofHttpResponse
@@ -24,8 +22,8 @@ import java.time.Instant
 import java.time.temporal.ChronoUnit.MICROS
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit.MILLISECONDS
@@ -34,48 +32,36 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.LockSupport
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
-import org.springframework.boot.test.context.SpringBootTest
-import org.springframework.boot.test.context.TestConfiguration
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
-import org.springframework.context.annotation.Bean
-import org.springframework.context.annotation.Primary
-import org.springframework.core.Ordered
-import org.springframework.core.annotation.Order
 import org.springframework.http.HttpHeaders
 import org.springframework.http.MediaType
 import org.springframework.mock.web.MockHttpServletResponse
-import org.springframework.test.context.ActiveProfiles
-import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get as httpGet
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate
-import org.springframework.transaction.event.TransactionPhase
-import org.springframework.transaction.event.TransactionalEventListener
 import tools.jackson.databind.JsonNode
-import tools.jackson.databind.ObjectMapper
 
-@SpringBootTest
-@ActiveProfiles("test")
-@AutoConfigureMockMvc
 class HomeRosterObservationScenarioTest(
-    @Autowired private val mvc: MockMvc,
-    @Autowired private val mapper: ObjectMapper,
-    @Autowired private val gateway: HomeGateway,
     @Autowired private val mutationFence: AccountHofMutationFence,
-    @Autowired private val clock: RequestClock,
     @Autowired private val accounts: AccountQueryRepository,
     @Autowired private val syncJobs: CharacterSyncJobRepository,
     @Autowired private val syncFailures: CharacterSyncFailureCommandRepository,
     @Autowired private val challenges: CaptchaChallengeRepository,
-    @Autowired private val passCommitGates: PassCommitGates,
     @Autowired private val transaction: TransactionTemplate,
     @Autowired private val accountService: HofAccountService,
     @Autowired private val passStatusRefresher: CaptchaPassStatusRefresher,
-) {
+) : ScenarioTestSupport() {
+    private lateinit var gateway: HomeGateway
+
+    @BeforeEach
+    fun setupHomeGateway() {
+        gateway = HomeGateway()
+        hofGateway.routeTo(gateway)
+    }
     @Test
     fun `전체 상세 동기화 중 다음 캐릭터의 HOF ID가 바뀌면 이전 ID를 다시 조회하거나 복원하지 않는다`() {
         val session = login("detail-sync-relinked")
@@ -220,7 +206,7 @@ class HomeRosterObservationScenarioTest(
     fun `뒤늦은 응답과 중복 관측은 최신 명단을 되돌리지 않고 다른 계정은 먼저 반영된다`() {
         val first = login("home-roster-order")
         val second = login("home-roster-other-account")
-        val earlier = Instant.now().plusSeconds(1)
+        val earlier = clock.now().plusSeconds(1)
         val later = earlier.plusSeconds(1)
         val sendOlderResponse = CountDownLatch(1)
         val older = Home(characterId = "202", funds = 202, time = 202, release = sendOlderResponse)
@@ -364,7 +350,7 @@ class HomeRosterObservationScenarioTest(
         val lockedHome = Home(characterId = "222", funds = 222, time = 222, pass = "0:24:06")
         gateway.homes[first.accountId] = lockedHome
         gateway.homes[second.accountId] = Home(characterId = "444", funds = 444, time = 444)
-        val requestedAt = Instant.now().plusSeconds(1).truncatedTo(MICROS)
+        val requestedAt = clock.now().plusSeconds(1).truncatedTo(MICROS)
         val holdingRow = CountDownLatch(1)
         val releaseRow = CountDownLatch(1)
         val workers = Executors.newFixedThreadPool(2)
@@ -489,7 +475,6 @@ class HomeRosterObservationScenarioTest(
 
     @Test
     fun `로그인과 재인증과 통행증 상태 갱신은 HOF HTTP 대기 중 DB 트랜잭션을 잡지 않고 명단 관측은 잠금 밖으로 지연한다`() {
-        gateway.txActiveDuringHttp.clear()
         val session = login("no-tx-during-http")
         assertEquals(
             listOf(false, false),
@@ -678,6 +663,7 @@ class HomeRosterObservationScenarioTest(
         val accounts = ConcurrentHashMap<String, Long>()
         val details = ConcurrentHashMap<Long, DetailRequests>()
         val loginHomes = ConcurrentHashMap<String, Home>()
+
         val txActiveDuringHttp = ConcurrentHashMap<Long, CopyOnWriteArrayList<Boolean>>()
 
         override fun execute(accountId: Long, request: HofRequest, cookies: Map<String, String>): HofHttpResponse {
@@ -701,42 +687,5 @@ class HomeRosterObservationScenarioTest(
             home.release?.let { check(it.await(10, SECONDS)) }
             return home.response(request.url)
         }
-    }
-
-    class RequestClock : TimeProvider {
-        private val requestTime = ThreadLocal<Instant>()
-
-        override fun now(): Instant = requestTime.get() ?: Instant.now()
-
-        fun <T> at(instant: Instant, action: () -> T): T {
-            requestTime.set(instant)
-            return try { action() } finally { requestTime.remove() }
-        }
-    }
-
-    class PassCommitGates {
-        private val gates = ConcurrentHashMap<Long, Gate>()
-
-        fun expect(accountId: Long): Gate = Gate().also { gates[accountId] = it }
-
-        @Order(Ordered.HIGHEST_PRECEDENCE)
-        @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
-        fun awaitRowLock(event: CaptchaPassValidObservedEvent) {
-            val gate = gates.remove(event.accountId) ?: return
-            gate.reached.countDown()
-            check(gate.proceed.await(10, SECONDS))
-        }
-
-        class Gate {
-            val reached = CountDownLatch(1)
-            val proceed = CountDownLatch(1)
-        }
-    }
-
-    @TestConfiguration(proxyBeanMethods = false)
-    class Config {
-        @Bean @Primary fun homeGateway() = HomeGateway()
-        @Bean @Primary fun requestClock() = RequestClock()
-        @Bean fun passCommitGates() = PassCommitGates()
     }
 }

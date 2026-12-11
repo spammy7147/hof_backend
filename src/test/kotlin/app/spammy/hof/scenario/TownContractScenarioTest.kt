@@ -3,53 +3,35 @@ package app.spammy.hof.scenario
 import app.spammy.hof.account.entity.HofAccountEntity
 import app.spammy.hof.account.entity.HofCookieEntity
 import app.spammy.hof.auth.service.JwtTokenService
-import app.spammy.hof.external.client.HofGateway
 import app.spammy.hof.external.model.HofHttpMethod
 import app.spammy.hof.external.model.HofHttpResponse
-import app.spammy.hof.external.model.HofRequest
 import jakarta.persistence.EntityManager
 import java.time.Instant
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
-import org.springframework.boot.test.context.SpringBootTest
-import org.springframework.boot.test.context.TestConfiguration
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
-import org.springframework.context.annotation.Bean
-import org.springframework.context.annotation.Primary
 import org.springframework.http.HttpHeaders
 import org.springframework.http.MediaType
-import org.springframework.test.context.ActiveProfiles
-import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import org.springframework.transaction.support.TransactionTemplate
-import tools.jackson.databind.ObjectMapper
 
-@SpringBootTest
-@ActiveProfiles("test")
-@AutoConfigureMockMvc
 class TownContractScenarioTest(
-    @Autowired private val mvc: MockMvc,
-    @Autowired private val mapper: ObjectMapper,
     @Autowired private val entities: EntityManager,
     @Autowired private val transaction: TransactionTemplate,
     @Autowired private val tokens: JwtTokenService,
-    @Autowired private val gateway: TownScenarioGateway,
-) {
+) : ScenarioTestSupport() {
     private var accountId: Long = 0
 
     @BeforeEach
     fun setupAccount() {
-        gateway.reset()
         accountId = requireNotNull(transaction.execute {
             val now = Instant.parse("2026-12-11T00:00:00Z")
-            val loginId = "town-contract-${System.nanoTime()}"
+            val loginId = "town-contract"
             val account = HofAccountEntity(loginId = loginId, encryptedPassword = "fixture", createdAt = now)
                 .also(entities::persist)
             entities.persist(
@@ -88,7 +70,7 @@ class TownContractScenarioTest(
         """.trimIndent()
 
         var fishingState = resetHtml
-        gateway.handler.set { req ->
+        hofGateway.routeTo { _, req, _ ->
             when {
                 req.url.endsWith("?hunt") ->
                     HofHttpResponse(
@@ -177,7 +159,7 @@ class TownContractScenarioTest(
             </div></body></html>
         """.trimIndent()
 
-        gateway.handler.set { req ->
+        hofGateway.routeTo { _, req, _ ->
             when {
                 req.method == HofHttpMethod.GET && req.url.contains("menu=auction") ->
                     HofHttpResponse(200, req.url, browseHtml, emptyMap())
@@ -237,7 +219,7 @@ class TownContractScenarioTest(
         """.trimIndent()
 
         var teamSaved = false
-        gateway.handler.set { req ->
+        hofGateway.routeTo { _, req, _ ->
             when {
                 req.method == HofHttpMethod.GET && req.url.contains("menu=rank") ->
                     HofHttpResponse(200, req.url, teamHtml(teamSaved), emptyMap())
@@ -282,7 +264,7 @@ class TownContractScenarioTest(
         """.trimIndent()
 
         var mode = "bare"
-        gateway.handler.set { req ->
+        hofGateway.routeTo { _, req, _ ->
             when {
                 req.method == HofHttpMethod.GET && req.url.contains("menu=buy") ->
                     HofHttpResponse(200, req.url, shopPage(1000), emptyMap())
@@ -335,7 +317,7 @@ class TownContractScenarioTest(
             </div></body></html>
         """.trimIndent()
 
-        gateway.handler.set { req ->
+        hofGateway.routeTo { _, req, _ ->
             when {
                 req.method == HofHttpMethod.GET && req.url.contains("menu=soulecho") ->
                     HofHttpResponse(200, req.url, soulEchoHtml("weapon", "에코 블레이드"), emptyMap())
@@ -391,7 +373,7 @@ class TownContractScenarioTest(
         """.trimIndent()
 
         var rested = false
-        gateway.handler.set { req ->
+        hofGateway.routeTo { _, req, _ ->
             when {
                 req.method == HofHttpMethod.GET && req.url.contains("menu=restroom") ->
                     HofHttpResponse(200, req.url, if (rested) restAfter else restBefore, emptyMap())
@@ -445,24 +427,4 @@ class TownContractScenarioTest(
 
     private fun fixture(path: String): String =
         requireNotNull(javaClass.getResource(path)) { "Missing fixture: $path" }.readText()
-
-    class TownScenarioGateway : HofGateway {
-        val handler = AtomicReference<(HofRequest) -> HofHttpResponse>({ req ->
-            HofHttpResponse(200, req.url, "<html><body></body></html>", emptyMap())
-        })
-
-        fun reset() {
-            handler.set { req -> HofHttpResponse(200, req.url, "<html><body></body></html>", emptyMap()) }
-        }
-
-        override fun execute(accountId: Long, request: HofRequest, cookies: Map<String, String>): HofHttpResponse =
-            handler.get().invoke(request)
-    }
-
-    @TestConfiguration(proxyBeanMethods = false)
-    class Config {
-        @Bean
-        @Primary
-        fun townScenarioGateway() = TownScenarioGateway()
-    }
 }

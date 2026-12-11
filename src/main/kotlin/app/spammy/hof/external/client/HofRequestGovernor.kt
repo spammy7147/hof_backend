@@ -69,6 +69,10 @@ class HofRequestGovernor(
         request: () -> HofBinaryResponse,
     ): HofBinaryResponse = executeInternal(accountId, origin, request) { response -> response.statusCode }
 
+    internal fun reset() {
+        accountStates.clear()
+    }
+
     private fun <T> executeInternal(
         accountId: Long,
         origin: HofRequestOrigin,

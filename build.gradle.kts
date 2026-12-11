@@ -1,3 +1,14 @@
+import com.google.cloud.tools.jib.gradle.extension.layerfilter.Configuration
+
+buildscript {
+	repositories {
+		mavenCentral()
+	}
+	dependencies {
+		classpath("com.google.cloud.tools:jib-layer-filter-extension-gradle:0.3.0")
+	}
+}
+
 plugins {
 	kotlin("jvm") version "2.3.21"
 	kotlin("kapt") version "2.3.21"
@@ -88,6 +99,24 @@ tasks.register<JavaExec>("generateBattleMapSeed") {
 
 jib {
 	configurationName = "productionRuntimeClasspath"
+	pluginExtensions {
+		pluginExtension {
+			implementation = "com.google.cloud.tools.jib.gradle.extension.layerfilter.JibLayerFilterExtension"
+			configuration(Action<Configuration> {
+				// Jib은 레이어 하나를 PATCH 한 번에 올린다. Cloudflare 업로드 한도에 맞춰 의존성을 나눈다.
+				filters {
+					filter {
+						glob = "/app/libs/{firebase-admin,gax,google,grpc,proto-google}-*.jar"
+						toLayer = "Google Cloud dependencies"
+					}
+					filter {
+						glob = "/app/libs/{hibernate,spring,tomcat}-*.jar"
+						toLayer = "Spring runtime dependencies"
+					}
+				}
+			})
+		}
+	}
 	from {
 		image = providers.gradleProperty("jibBaseImage").orElse("eclipse-temurin:21-jre-alpine").get()
 		platforms {

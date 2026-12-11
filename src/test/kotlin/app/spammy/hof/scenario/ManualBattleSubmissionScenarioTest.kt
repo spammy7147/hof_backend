@@ -8,10 +8,8 @@ import app.spammy.hof.battle.entity.BattleMapEntity
 import app.spammy.hof.battle.model.BattleMapKeyMode
 import app.spammy.hof.character.entity.CharacterEntity
 import app.spammy.hof.external.client.HofGateway
-import app.spammy.hof.external.model.HofBattleResult
 import app.spammy.hof.external.model.HofHttpResponse
 import app.spammy.hof.external.model.HofRequest
-import app.spammy.hof.external.parser.BattleResultParser
 import app.spammy.hof.town.common.service.AccountHofMutationFence
 import jakarta.persistence.EntityManager
 import java.io.IOException
@@ -25,35 +23,31 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
-import org.springframework.boot.test.context.SpringBootTest
-import org.springframework.boot.test.context.TestConfiguration
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
-import org.springframework.context.annotation.Bean
-import org.springframework.context.annotation.Primary
 import org.springframework.http.HttpHeaders
 import org.springframework.http.MediaType
-import org.springframework.test.context.ActiveProfiles
-import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.ResultActions
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import org.springframework.transaction.support.TransactionTemplate
 
-@SpringBootTest
-@ActiveProfiles("test")
-@AutoConfigureMockMvc
 class ManualBattleSubmissionScenarioTest(
-    @Autowired private val mvc: MockMvc,
     @Autowired private val entities: EntityManager,
     @Autowired private val transaction: TransactionTemplate,
     @Autowired private val tokens: JwtTokenService,
-    @Autowired private val gateway: BattleGateway,
     @Autowired private val mutationFence: AccountHofMutationFence,
     @Autowired private val parser: ObservableBattleResultParser,
-) {
+) : ScenarioTestSupport() {
+    private lateinit var gateway: BattleGateway
+
+    @BeforeEach
+    fun setupBattleGateway() {
+        gateway = BattleGateway()
+        hofGateway.routeTo(gateway)
+    }
     @Test
     fun `패턴 불러오기 요청이 실패하면 전투 미제출을 알리고 원본 전투 요청을 보내지 않는다`() {
         val mapCode = "manual-preload"
@@ -118,18 +112,19 @@ class ManualBattleSubmissionScenarioTest(
                 }.get(5, SECONDS)
                 fenceFreeDuringBattleSubmit.set(acquiredByOtherThread)
             }
-            parser.onParseAll = {
+            val observeParse = {
                 val acquiredByOtherThread = checker.submit<Boolean> {
                     mutationFence.tryExecuteChange(accountId) { false }
                 }.get(5, SECONDS)
                 fenceFreeDuringParse.set(acquiredByOtherThread)
             }
-            runBattle(accountId, mapCode).andExpect(status().isOk)
+            parser.observeParse(observeParse) {
+                runBattle(accountId, mapCode).andExpect(status().isOk)
+            }
             assertFalse(fenceFreeDuringBattleSubmit.get(), "HOF 전투 제출 중에는 mutationFence를 점유해야 한다")
             assertTrue(fenceFreeDuringParse.get(), "전투 결과 파싱과 로그 저장은 mutationFence 밖에서 실행되어야 한다")
         } finally {
             gateway.onBattleSubmit.remove(accountId)
-            parser.onParseAll = null
             checker.shutdown()
             check(checker.awaitTermination(5, SECONDS))
         }
@@ -205,21 +200,5 @@ class ManualBattleSubmissionScenarioTest(
             onBattleSubmit[accountId]?.invoke()
             return HofHttpResponse(200, request.url, """<div id="menu2"></div>전투 결과""", emptyMap())
         }
-    }
-
-    class ObservableBattleResultParser : BattleResultParser() {
-        @Volatile
-        var onParseAll: (() -> Unit)? = null
-
-        override fun parseAll(html: String, playerName: String?, baseUrl: String): List<HofBattleResult> {
-            onParseAll?.invoke()
-            return super.parseAll(html, playerName, baseUrl)
-        }
-    }
-
-    @TestConfiguration(proxyBeanMethods = false)
-    class Config {
-        @Bean @Primary fun battleGateway() = BattleGateway()
-        @Bean @Primary fun observableBattleResultParser() = ObservableBattleResultParser()
     }
 }

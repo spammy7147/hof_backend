@@ -2,7 +2,6 @@ package app.spammy.hof.scenario
 
 import app.spammy.hof.auth.service.JwtTokenService
 import app.spammy.hof.battle.repository.BattleLogQueryRepository
-import app.spammy.hof.common.time.TimeProvider
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
@@ -10,29 +9,18 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
-import org.springframework.boot.test.context.SpringBootTest
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
 import org.springframework.http.HttpHeaders
 import org.springframework.jdbc.core.JdbcTemplate
-import org.springframework.test.context.ActiveProfiles
-import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import tools.jackson.databind.JsonNode
-import tools.jackson.databind.ObjectMapper
 
-@SpringBootTest
-@ActiveProfiles("test")
-@AutoConfigureMockMvc
 class BattleLogPaginationScenarioTest(
-    @Autowired private val mvc: MockMvc,
-    @Autowired private val mapper: ObjectMapper,
     @Autowired private val jdbc: JdbcTemplate,
     @Autowired private val tokens: JwtTokenService,
-    @Autowired private val timeProvider: TimeProvider,
     @Autowired private val battleLogQueryRepository: BattleLogQueryRepository,
-) {
+) : ScenarioTestSupport() {
     @Test
     fun `전투 로그를 읽는 사이 새 기록이 생겨도 같은 결과의 이전 로그를 끝까지 읽는다`() {
         val account = account("battle-log-reader")
@@ -131,7 +119,8 @@ class BattleLogPaginationScenarioTest(
     fun `전투 통계는 단일 조건부 집계로 기간별 Funds와 전투 수를 계산하고 요약 생략 시 맵 결과만 반환한다`() {
         val account = account("battle-stats-summary")
         val other = account("battle-stats-other")
-        val now = timeProvider.now().atOffset(ZoneOffset.UTC)
+        val now = Instant.parse("2026-12-11T02:00:00Z").atOffset(ZoneOffset.UTC)
+        clock.fix(now.toInstant())
         log(account, "오늘 승리", now, outcome = "VICTORY", categoryId = "battle_map", mapCode = "0001", funds = 100)
         log(account, "오늘 패배(Funds 없음)", now.minusSeconds(1), outcome = "DEFEAT", categoryId = "adventure_map", mapCode = "adv1", funds = null)
         log(other, "타 계정 기록", now, outcome = "DEFEAT", categoryId = "adventure_map", mapCode = "adv1", funds = 999)
