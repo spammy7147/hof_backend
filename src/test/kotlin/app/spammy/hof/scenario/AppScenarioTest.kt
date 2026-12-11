@@ -87,7 +87,7 @@ class AppScenarioTest(
     }
 
     @Test
-    fun `잘못된 자격증명과 누락되거나 변조된 Bearer 토큰은 401을 반환하고 계정이나 세션을 저장하지 않는다`() {
+    fun `잘못된 자격증명과 누락되거나 변조된 Bearer 토큰은 401을 반환하고 세션 토큰·쿠키·완료된 로그인 시각을 저장하지 않는다`() {
         hofGateway.routeTo { _, request, _ ->
             when (request.method) {
                 HofHttpMethod.GET ->

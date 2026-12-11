@@ -86,7 +86,8 @@ class CardPageParserTest {
         assertEquals(20, options.maxQuantity)
         assertTrue(page.history.isNotEmpty())
         val afterAction = parser.parseUpgrade(html, URL, forms.parse(html, URL), ParsedTownResult(emptyList(), emptyList()))
-        assertTrue(afterAction.result!!.messages.any { it.contains("합성 성공") })
+        val result = assertNotNull(afterAction.result)
+        assertTrue(result.messages.any { it.contains("합성 성공") })
     }
 
     @Test fun `upgrade omits the repeated cost item table header from live card candidates`() {

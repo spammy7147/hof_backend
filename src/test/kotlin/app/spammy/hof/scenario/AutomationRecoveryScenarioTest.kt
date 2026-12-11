@@ -63,7 +63,6 @@ import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
-import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -77,22 +76,23 @@ import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.transaction.PlatformTransactionManager
 import org.springframework.transaction.support.TransactionTemplate
 
-class AutomationRecoveryScenarioTest : ScenarioTestSupport() {
-    @Autowired private lateinit var entities: EntityManager
-    @Autowired private lateinit var transactions: PlatformTransactionManager
-    @Autowired private lateinit var jdbc: JdbcTemplate
-    @Autowired private lateinit var refreshTokens: RefreshTokenService
-    @Autowired private lateinit var dueAccounts: AutomationRecoveryDueAccountQuery
-    @Autowired private lateinit var wakeups: AutomationWakeupPort
-    @Autowired private lateinit var publisher: AutomationOutboxPublisher
-    @Autowired private lateinit var outbox: AutomationOutboxQueryRepository
-    @Autowired private lateinit var journal: AutomationDecisionJournal
-    @Autowired private lateinit var convergenceStore: ConvergenceStore
-    @Autowired private lateinit var selectionFactory: StoredActionConvergenceSelectionFactory
-    @Autowired private lateinit var unifiedAutomation: UnifiedAutomationService
-    @Autowired private lateinit var typedRuntime: TypedAutomationRuntimeService
-    @Autowired private lateinit var typedQueries: TypedAutomationQueryRepository
-    @Autowired private lateinit var actionCodec: StoredTypedAutomationActionCodec
+class AutomationRecoveryScenarioTest(
+    @Autowired private val entities: EntityManager,
+    @Autowired private val transactions: PlatformTransactionManager,
+    @Autowired private val jdbc: JdbcTemplate,
+    @Autowired private val refreshTokens: RefreshTokenService,
+    @Autowired private val dueAccounts: AutomationRecoveryDueAccountQuery,
+    @Autowired private val wakeups: AutomationWakeupPort,
+    @Autowired private val publisher: AutomationOutboxPublisher,
+    @Autowired private val outbox: AutomationOutboxQueryRepository,
+    @Autowired private val journal: AutomationDecisionJournal,
+    @Autowired private val convergenceStore: ConvergenceStore,
+    @Autowired private val selectionFactory: StoredActionConvergenceSelectionFactory,
+    @Autowired private val unifiedAutomation: UnifiedAutomationService,
+    @Autowired private val typedRuntime: TypedAutomationRuntimeService,
+    @Autowired private val typedQueries: TypedAutomationQueryRepository,
+    @Autowired private val actionCodec: StoredTypedAutomationActionCodec,
+) : ScenarioTestSupport() {
 
     @Test
     fun `시작 복구가 중단된 계정을 깨워 낚시를 한 번 마치고 후속 판단을 실행한다`() {
@@ -138,7 +138,7 @@ class AutomationRecoveryScenarioTest : ScenarioTestSupport() {
                 presetMode = PresetSelectionMode.PRIMARY,
                 presetId = fixture.presetId,
                 battleCount = 1,
-                executionIdentity = UUID.randomUUID().toString(),
+                executionIdentity = "preview-union-priority-fallthrough",
                 source = BattleAutomationActionSource.UNION_AUTOMATION,
                 resolvedParty = ResolvedAutomationParty(
                     characterIds = listOf("char-1"),
@@ -151,7 +151,7 @@ class AutomationRecoveryScenarioTest : ScenarioTestSupport() {
             fixture.accountId,
             SelectedAutomationAction(
                 entryId = fixture.unionEntryId,
-                executionIdentity = "held-union-${UUID.randomUUID()}",
+                executionIdentity = "held-union-priority-fallthrough",
                 actionKind = unionPreview.actionKind,
                 scope = unionPreview.scope,
                 policyVersion = ProductionActionEvidenceInterpreter.VERSION_1,
@@ -204,7 +204,7 @@ class AutomationRecoveryScenarioTest : ScenarioTestSupport() {
             fixture.accountId,
             SelectedAutomationAction(
                 entryId = fixture.homeEntryId,
-                executionIdentity = "held-home-a-${UUID.randomUUID()}",
+                executionIdentity = "held-home-a-same-entry-isolation",
                 actionKind = previewA.actionKind,
                 scope = previewA.scope,
                 policyVersion = ProductionActionEvidenceInterpreter.VERSION_1,
@@ -752,7 +752,7 @@ class AutomationRecoveryScenarioTest : ScenarioTestSupport() {
             val entry = entities.find(AutomationEntryEntity::class.java, entryId)
             val stored = StoredTypedAutomationAction(
                 entryId = entryId,
-                executionIdentity = "prepared-home-${UUID.randomUUID()}",
+                executionIdentity = "prepared-home-$accountId-${quest.id}",
                 payload = StoredTypedActionPayload.HomeQuest(
                     questId = quest.id,
                     actionId = requireNotNull(quest.actionId),

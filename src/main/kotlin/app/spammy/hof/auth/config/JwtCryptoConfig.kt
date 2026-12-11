@@ -8,7 +8,6 @@ import java.time.ZoneOffset
 import java.util.Base64
 import javax.crypto.SecretKey
 import javax.crypto.spec.SecretKeySpec
-import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator
@@ -23,13 +22,11 @@ import org.springframework.security.oauth2.jwt.NimbusJwtEncoder
 
 /** HS256 Access JWT의 발급과 검증에 동일한 서버 비밀키를 연결한다. */
 @Configuration
-class JwtCryptoConfig @Autowired constructor(
+class JwtCryptoConfig(
     private val properties: AuthProperties,
     private val timeProvider: TimeProvider,
 ) {
     private val secretKey: SecretKey by lazy { decodeSecret(properties.jwtSecret) }
-
-    constructor(properties: AuthProperties) : this(properties, TimeProvider(Instant::now))
 
     /** Access JWT를 HS256으로 서명하는 encoder를 제공한다. */
     @Bean

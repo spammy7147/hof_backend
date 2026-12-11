@@ -19,7 +19,7 @@ class StoredTypedAutomationActionCodecTest {
     private val codec = StoredTypedAutomationActionCodec(jacksonObjectMapper())
 
     @Test
-    fun `콜로세움 저장 행동은 5인 팀을 보존하고 잘못된 팀은 거부한다`() {
+    fun `preserves five member colosseum team and rejects invalid teams`() {
         val team = (1..5).map { "fighter-$it" }
         val action = StoredTypedAutomationAction(12, "colosseum", StoredTypedActionPayload.Colosseum(team))
         assertEquals(action, codec.decode(codec.encode(action).json))

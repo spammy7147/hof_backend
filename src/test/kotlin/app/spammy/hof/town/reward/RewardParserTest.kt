@@ -49,7 +49,7 @@ class RewardParserTest {
         assertEquals(8, box.owned)
     }
 
-    @Test fun `실서버 AllOpen 필드의 1000개 문구를 thousand action으로 해석한다`() {
+    @Test fun `interprets live AllOpen field with 1000 label as thousand action`() {
         val html = fixture("stash.html")
             .replace("  <input type=\"submit\" name=\"Open1000\" value=\"1000개 열기\">", "")
             .replace("name=\"AllOpen\" value=\"전부 열기\"", "name=\"AllOpen\" value=\"1000개 열기\"")

@@ -8,6 +8,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -21,7 +22,7 @@ class QuestPageParserTest {
     }
 
     @Test
-    fun `완전한 비대상 퀘스트 목록과 오류 화면을 구분한다`() {
+    fun distinguishesCompleteEmptyQuestListFromErrorPage() {
         val completeHtml = checkNotNull(
             javaClass.classLoader.getResource("fixtures/quest/quest-complete-empty.html"),
         ).readText()
@@ -42,7 +43,7 @@ class QuestPageParserTest {
     }
 
     @Test
-    fun `오류 상태와 페이지 종료 표식이 잘린 skeleton은 대상 부재를 증명하지 못한다`() {
+    fun truncatedSkeletonWithErrorStateAndMissingTerminatorDoesNotProveTargetAbsence() {
         val completeHtml = checkNotNull(
             javaClass.classLoader.getResource("fixtures/quest/quest-complete-empty.html"),
         ).readText()
@@ -62,7 +63,7 @@ class QuestPageParserTest {
     }
 
     @Test
-    fun `필수 영역의 알 수 없는 data row는 target absence로 축약하지 않는다`() {
+    fun unknownDataRowInRequiredSectionIsNotCollapsedIntoTargetAbsence() {
         val completeHtml = checkNotNull(
             javaClass.classLoader.getResource("fixtures/quest/quest-complete-empty.html"),
         ).readText()
@@ -80,7 +81,7 @@ class QuestPageParserTest {
     }
 
     @Test
-    fun `rowspan이 소유한 continuation row는 완전한 quest block으로 인정한다`() {
+    fun rowspanOwnedContinuationRowIsRecognizedAsCompleteQuestBlock() {
         val completeHtml = checkNotNull(
             javaClass.classLoader.getResource("fixtures/quest/quest-complete-empty.html"),
         ).readText()
@@ -103,7 +104,7 @@ class QuestPageParserTest {
     }
 
     @Test
-    fun `필수 퀘스트 영역 하나가 잘린 응답은 대상 부재를 증명하지 못한다`() {
+    fun responseMissingRequiredQuestSectionDoesNotProveTargetAbsence() {
         val completeHtml = checkNotNull(
             javaClass.classLoader.getResource("fixtures/quest/quest-complete-empty.html"),
         ).readText()
@@ -122,7 +123,7 @@ class QuestPageParserTest {
     }
 
     @Test
-    fun `quest identity survives action disappearance and distinguishes duplicate display codes`() {
+    fun questIdentitySurvivesActionDisappearanceAndDistinguishesDuplicateDisplayCodes() {
         val actionable = parser.parse(
             """
             <div id="contents"><h4>수락 가능 퀘스트</h4><table><tr>
@@ -542,7 +543,7 @@ class QuestPageParserTest {
                 미션 : 몬스터 처치( Killer Maid ) - 야간 - [ 3 / 30 ]
                 """.trimIndent(),
             ),
-        ).single().missions.associate { it.progress!!.current to it.key }
+        ).single().missions.associate { assertNotNull(it.progress).current to it.key }
         val changedMissions = parser.parse(
             questWithMissions(
                 """
@@ -555,7 +556,7 @@ class QuestPageParserTest {
         ).single().missions
         val changedKeysByCurrent = changedMissions
             .filter { it.type == QuestMissionType.MONSTER_KILL }
-            .associate { it.progress!!.current to it.key }
+            .associate { assertNotNull(it.progress).current to it.key }
 
         assertEquals(3, originalKeysByCurrent.values.toSet().size)
         assertEquals(originalKeysByCurrent, changedKeysByCurrent)

@@ -13,7 +13,7 @@ class HofFormParserTest {
     private val parser = HofFormParser()
 
     @Test
-    fun `table 때문에 DOM에서 떨어진 컨트롤은 원래 폼 소유권과 순서를 유지한다`() {
+    fun `controls detached by table markup preserve original form ownership and order`() {
         val html = """
             <table><form method="post" action="?menu=rank">
             <tr><td>A<input type="checkbox" name="char_101" value="1" checked></td>

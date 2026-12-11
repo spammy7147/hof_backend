@@ -23,7 +23,7 @@ class HofHtmlParserTest {
     }
 
     @Test
-    fun `feature cleanup 전에 foot 안의 공통 페이지 종료 표식을 확인한다`() {
+    fun `checks common page terminator inside foot before feature cleanup`() {
         val html = """
             <main><p>기능 본문</p></main>
             <div id="foot">

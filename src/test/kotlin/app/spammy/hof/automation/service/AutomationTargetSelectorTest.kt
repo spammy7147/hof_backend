@@ -96,7 +96,7 @@ class AutomationTargetSelectorTest {
     )
 
     @Test
-    fun `상태 조회 오류는 앞서 스킵한 항목과 실패 위치를 기록하고 원래 재시도 예외를 유지한다`() {
+    fun `state lookup failure records prior skipped entries and failure location while preserving retry exception`() {
         val battle = battleDecisionEntry()
         Mockito.`when`(typed.findEntries(7)).thenReturn(listOf(battleEntry, adventureEntry))
         Mockito.`when`(loader.loadEntry(7, battleEntry.id, null)).thenReturn(battle)
@@ -123,7 +123,7 @@ class AutomationTargetSelectorTest {
     }
 
     @Test
-    fun `판단 코드 오류는 성공적으로 읽은 상태와 실패 단계를 함께 보존한다`() {
+    fun `decision code failure preserves successfully read state and failure phase`() {
         val battle = battleDecisionEntry()
         Mockito.`when`(typed.findEntries(7)).thenReturn(listOf(battleEntry))
         Mockito.`when`(loader.loadEntry(7, battleEntry.id, null)).thenReturn(battle)
@@ -139,7 +139,7 @@ class AutomationTargetSelectorTest {
     }
 
     @Test
-    fun `진단 저장 실패가 기존 오류의 복구 방식을 바꾸지 않는다`() {
+    fun `diagnostic save failure does not alter recovery handling of the original error`() {
         Mockito.`when`(typed.findEntries(7)).thenReturn(listOf(battleEntry))
         val failure = SafeRetryableAutomationException("일시적인 연결 실패")
         Mockito.`when`(loader.loadEntry(7, battleEntry.id, null)).thenThrow(failure)
@@ -149,7 +149,7 @@ class AutomationTargetSelectorTest {
     }
 
     @Test
-    fun `레이드 판단 예외도 해당 항목의 실패 이력으로 남긴다`() {
+    fun `raid decision exception is also recorded in that entry failure history`() {
         Mockito.`when`(typed.findEntries(7)).thenReturn(listOf(raidEntry))
         val failure = SafeRetryableAutomationException("레이드 관측 실패")
         Mockito.`when`(defaultRaidModule.decide(7)).thenThrow(failure)
@@ -161,7 +161,7 @@ class AutomationTargetSelectorTest {
     }
 
     @Test
-    fun `상위 준비 오류 보류는 하위 항목의 실행 가능한 행동을 막지 않는다`() {
+    fun `higher entry preparation error hold does not block runnable actions in lower entries`() {
         val lower = battleDecisionEntry()
         val action = BattleMapAutomationAction(7, java.time.LocalDate.parse("2026-07-23"),
             "battle_map", "map-1", PresetSelectionMode.PRIMARY, 3, 1, "lower-after-failure")
@@ -181,7 +181,7 @@ class AutomationTargetSelectorTest {
     }
 
     @Test
-    fun `설정 변경 재판단은 오류 이력을 만들지 않는다`() {
+    fun `configuration change redecision does not record an error history`() {
         Mockito.`when`(typed.findEntries(7)).thenReturn(listOf(battleEntry))
         Mockito.`when`(loader.loadEntry(7, battleEntry.id, null)).thenThrow(TypedAutomationConfigurationChangedException())
         assertFailsWith<TypedAutomationConfigurationChangedException> { selector.select(7) }
@@ -408,7 +408,7 @@ class AutomationTargetSelectorTest {
     }
 
     @Test
-    fun `전투 gate가 열린 동안 전투 entry를 건너뛰고 비전투 퀘스트를 선택한다`() {
+    fun `skips battle entries while battle gate is open and selects a non-battle quest`() {
         val battleSnapshot = battleDecisionEntry()
         val questSnapshot = questDecisionEntry()
         val battleAction = BattleMapAutomationAction(
@@ -456,7 +456,7 @@ class AutomationTargetSelectorTest {
     }
 
     @Test
-    fun `shadow에서도 legacy 결과 미관측 baseline만 보류하고 다른 entry를 선택한다`() {
+    fun `shadow mode holds only unobserved legacy baseline and selects another entry`() {
         val store = InMemoryConvergenceStore()
         val convergence = DefaultAutomationActionConvergenceModule(store, TimeProvider { now })
         val factory = StoredActionConvergenceSelectionFactory()
@@ -518,7 +518,7 @@ class AutomationTargetSelectorTest {
     }
 
     @Test
-    fun `shadow selector는 다른 최신 baseline을 본 뒤 새 사이클의 과거 baseline을 다시 선택한다`() {
+    fun `shadow selector reselects an earlier baseline in a new cycle after observing a newer baseline`() {
         val store = InMemoryConvergenceStore()
         val convergence = DefaultAutomationActionConvergenceModule(store, TimeProvider { now })
         val factory = StoredActionConvergenceSelectionFactory()
@@ -587,7 +587,7 @@ class AutomationTargetSelectorTest {
     }
 
     @Test
-    fun `shadow raid selector는 완전한 비실행 상태 뒤 새 사이클 등록을 다시 선택한다`() {
+    fun `shadow raid selector reselects registration in a new cycle after a complete idle state`() {
         val store = InMemoryConvergenceStore()
         val convergence = DefaultAutomationActionConvergenceModule(store, TimeProvider { now })
         val factory = StoredActionConvergenceSelectionFactory()
@@ -756,7 +756,7 @@ class AutomationTargetSelectorTest {
     }
 
     @Test
-    fun `자택 식별자 gap은 해당 scope만 pending으로 만들고 다음 entry를 계속 선택한다`() {
+    fun `home identifier gap marks only that scope pending and keeps selecting the next entry`() {
         val homeEntry = AutomationEntryEntity(15, account, AutomationType.HOME_QUEST, 0, true, now, now)
         val store = InMemoryConvergenceStore()
         val convergence = DefaultAutomationActionConvergenceModule(store, TimeProvider { now })
@@ -819,7 +819,7 @@ class AutomationTargetSelectorTest {
     }
 
     @Test
-    fun `자택 식별자 gap이 해소되면 observation scope를 닫고 최신 행동을 선택한다`() {
+    fun `resolved home identifier gap closes observation scope and selects the latest action`() {
         val homeEntry = AutomationEntryEntity(15, account, AutomationType.HOME_QUEST, 0, true, now, now)
         val store = InMemoryConvergenceStore()
         val convergence = DefaultAutomationActionConvergenceModule(store, TimeProvider { now })
@@ -1005,7 +1005,7 @@ class AutomationTargetSelectorTest {
     }
 
     @Test
-    fun `대기 작업을 재개하면 현재 판단을 끝내고 낮은 항목은 새 판단으로 넘긴다`() {
+    fun `resuming parked work ends the current decision and defers lower entries to a new decision`() {
         val home = AutomationEntryEntity(101, account, AutomationType.HOME_QUEST, 0, true, now, now)
         val raid = AutomationEntryEntity(102, account, AutomationType.RAID, 1, true, now, now)
         val unionEntry = AutomationEntryEntity(103, account, AutomationType.UNION, 2, true, now, now)
@@ -1113,7 +1113,7 @@ class AutomationTargetSelectorTest {
     }
 
     @Test
-    fun `실행 중 작업은 설정 우선순위를 재평가하지 않고 먼저 진전시킨다`() {
+    fun `running work advances first without reevaluating configured priority order`() {
         val home = AutomationEntryEntity(101, account, AutomationType.HOME_QUEST, 0, true, now, now)
         val runningQuestEntry = AutomationEntryEntity(105, account, AutomationType.QUEST, 4, true, now, now)
         val runningQuest = session(
@@ -1578,7 +1578,7 @@ class AutomationTargetSelectorTest {
     }
 
     @Test
-    fun `다음 확인 시각 전인 레이드도 하위 항목 선택 이력에 스킵을 남긴다`() {
+    fun `raid before its next check time still records a skip in lower entry selection history`() {
         val retryAt = now.plusSeconds(900)
         val lowerQuest = AutomationEntryEntity(15, account, AutomationType.QUEST, 1, true, now, now)
         val questSnapshot = questDecisionEntry(lowerQuest.id)
@@ -1605,7 +1605,7 @@ class AutomationTargetSelectorTest {
     }
 
     @Test
-    fun `재확인 시각 없는 레이드 보류도 유휴 판단 이력에서 사라지지 않는다`() {
+    fun `raid hold without a recheck time remains visible in idle decision history`() {
         val holdMessage = "진행 중인 레이드 상태를 확인할 수 없습니다."
         Mockito.`when`(typed.findEntries(7)).thenReturn(listOf(raidEntry))
         Mockito.`when`(work.findWaiting(7)).thenReturn(listOf(

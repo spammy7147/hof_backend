@@ -32,7 +32,7 @@ class BattleMapParserTest {
     }
 
     @Test
-    fun `숫자가 텍스트에서 빠진 모험맵 승리 표식도 완료로 읽는다`() {
+    fun `treats adventure map victory marker without numeric count as completed`() {
         val html = """
             <div id="mapgroup9">
               <div>
@@ -48,7 +48,7 @@ class BattleMapParserTest {
     }
 
     @Test
-    fun `모험맵 대상 부재는 전체 문서와 모든 map identity를 해석했을 때만 권위가 있다`() {
+    fun `adventure map target absence is authoritative only with complete document and resolved map identities`() {
         val html = """
             <html><body>
               <div id="contents">
@@ -103,7 +103,7 @@ class BattleMapParserTest {
     }
 
     @Test
-    fun `해석하지 못한 모험맵 identity가 있으면 완전한 footer가 있어도 권위가 없다`() {
+    fun `unresolved adventure map identity removes authority even with complete footer`() {
         val html = """
             <html><body>
               <div id="contents">
@@ -194,7 +194,7 @@ class BattleMapParserTest {
     }
 
     @Test
-    fun `다중 맵 페이지에서도 카드에 직접 결합된 레이드 쿨타임은 direct로 유지한다`() {
+    fun `keeps card bound raid cooldown direct even on multi map pages`() {
         val html = """
             <div id="mapgroup1">
               <div>
@@ -217,7 +217,7 @@ class BattleMapParserTest {
     }
 
     @Test
-    fun `바깥 wrapper의 레이드 타이머는 실제 fixture 전까지 실행 가능으로 추정하지 않는다`() {
+    fun `outer wrapper raid timer is not assumed runnable without matching fixture evidence`() {
         val html = """
             <section class="raid-wrapper">
               <span>다음 전투까지 99초 남음</span>
@@ -235,7 +235,7 @@ class BattleMapParserTest {
     }
 
     @Test
-    fun `레이드 쿨타임 광고의 숫자를 파싱하지 못하면 incomplete 근거를 만든다`() {
+    fun `unparseable raid cooldown advertisement numbers produce incomplete evidence`() {
         val html = """
             <div><span>다음 전투까지 알 수 없는 초 남음</span></div>
             <div><a href="index.php?raid_common=raid001">Raid - 마을 시가지</a></div>

@@ -35,7 +35,7 @@ class RaidBattlePreSubmitGuardTest {
     }
 
     @Test
-    fun `fallback enforcement가 꺼지면 기존 로컬 게이트는 제출 직전 검사를 막지 않는다`() {
+    fun `disabled fallback enforcement allows submission past a local safety gate`() {
         Mockito.`when`(store.load(7)).thenReturn(state(
             gate = RaidBattleSafetyGate(
                 raidId = "Raid001",
@@ -66,7 +66,7 @@ class RaidBattlePreSubmitGuardTest {
     }
 
     @Test
-    fun `fallback enforcement가 꺼져도 HOF 직접 게이트는 제출을 계속 막는다`() {
+    fun `disabled fallback enforcement still blocks submission on a direct HOF gate`() {
         Mockito.`when`(store.load(7)).thenReturn(state(
             gate = RaidBattleSafetyGate(
                 raidId = "Raid001",

@@ -69,67 +69,50 @@ class CoreWriteConcurrencyScenarioTest(
         val account = createAccount("refresh-race-user")
         val original = refreshTokens.issue(account, AuthClientType.NATIVE.name)
 
-        val ready = CountDownLatch(2)
-        val start = CountDownLatch(1)
-        val executor = Executors.newFixedThreadPool(2)
-        try {
-            val futures = List(2) {
-                CompletableFuture.supplyAsync({
-                    ready.countDown()
-                    check(start.await(10, TimeUnit.SECONDS))
-                    runCatching { refreshTokens.rotate(original.value) }
-                }, executor)
-            }
-            assertTrue(ready.await(10, TimeUnit.SECONDS))
-            start.countDown()
-
-            val results = futures.map { it.get(10, TimeUnit.SECONDS) }
-            val succeeded = results.filter { it.isSuccess }
-            val failed = results.filter { it.isFailure }
-            assertEquals(1, succeeded.size, "동시 회전 요청 중 정확히 하나만 성공해야 한다.")
-            assertEquals(1, failed.size, "동시 회전 요청 중 나머지 하나는 충돌로 거절되어야 한다.")
-
-            val conflict = assertIs<ApiException>(failed.single().exceptionOrNull())
-            assertEquals(ErrorCode.REFRESH_RETRY_REQUIRED, conflict.errorCode)
-            assertEquals(409, conflict.errorCode.status.value())
-
-            val activeCount = TransactionTemplate(transactions).execute {
-                refreshTokenQueries.countActiveByAccountId(account.id, clock.now())
-            }
-            assertEquals(1L, activeCount)
-            assertTrue(authorization.isExecutionAllowed(account.id))
-
-            // 유예 시간(10s) 이내 재요청은 HTTP 409 REFRESH_RETRY_REQUIRED로 패밀리를 유지한다.
-            mvc.perform(
-                post("/api/auth/refresh")
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .content("""{"refreshToken":"${original.value}"}"""),
-            )
-                .andExpect(status().isConflict)
-                .andExpect(jsonPath("$.code").value("REFRESH_RETRY_REQUIRED"))
-
-            // 유예 시간(10s) 경과 후 이미 회전된 토큰을 재사용하면 HTTP 401과 함께 패밀리 전체 폐기가 커밋된다.
-            clock.advance(Duration.ofSeconds(11))
-            mvc.perform(
-                post("/api/auth/refresh")
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .content("""{"refreshToken":"${original.value}"}"""),
-            )
-                .andExpect(status().isUnauthorized)
-                .andExpect(jsonPath("$.code").value("REFRESH_TOKEN_REUSED"))
-
-            val remainingAfterReuse = TransactionTemplate(transactions).execute {
-                refreshTokenQueries.countActiveByAccountId(account.id, clock.now())
-            }
-            assertEquals(0L, remainingAfterReuse, "재사용 탐지 예외에서도 패밀리 폐기가 롤백되지 않아야 한다.")
-            val rotatedWinner = succeeded.single().getOrThrow()
-            val error = assertFailsWith<ApiException> { refreshTokens.rotate(rotatedWinner.value) }
-            assertEquals(ErrorCode.AUTH_TOKEN_INVALID, error.errorCode)
-        } finally {
-            start.countDown()
-            executor.shutdownNow()
-            assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS))
+        val results = runConcurrently(2) {
+            runCatching { refreshTokens.rotate(original.value) }
         }
+        val succeeded = results.filter { it.isSuccess }
+        val failed = results.filter { it.isFailure }
+        assertEquals(1, succeeded.size, "동시 회전 요청 중 정확히 하나만 성공해야 한다.")
+        assertEquals(1, failed.size, "동시 회전 요청 중 나머지 하나는 충돌로 거절되어야 한다.")
+
+        val conflict = assertIs<ApiException>(failed.single().exceptionOrNull())
+        assertEquals(ErrorCode.REFRESH_RETRY_REQUIRED, conflict.errorCode)
+        assertEquals(409, conflict.errorCode.status.value())
+
+        val activeCount = TransactionTemplate(transactions).execute {
+            refreshTokenQueries.countActiveByAccountId(account.id, clock.now())
+        }
+        assertEquals(1L, activeCount)
+        assertTrue(authorization.isExecutionAllowed(account.id))
+
+        // 유예 시간(10s) 이내 재요청은 HTTP 409 REFRESH_RETRY_REQUIRED로 패밀리를 유지한다.
+        mvc.perform(
+            post("/api/auth/refresh")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""{"refreshToken":"${original.value}"}"""),
+        )
+            .andExpect(status().isConflict)
+            .andExpect(jsonPath("$.code").value("REFRESH_RETRY_REQUIRED"))
+
+        // 유예 시간(10s) 경과 후 이미 회전된 토큰을 재사용하면 HTTP 401과 함께 패밀리 전체 폐기가 커밋된다.
+        clock.advance(Duration.ofSeconds(11))
+        mvc.perform(
+            post("/api/auth/refresh")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""{"refreshToken":"${original.value}"}"""),
+        )
+            .andExpect(status().isUnauthorized)
+            .andExpect(jsonPath("$.code").value("REFRESH_TOKEN_REUSED"))
+
+        val remainingAfterReuse = TransactionTemplate(transactions).execute {
+            refreshTokenQueries.countActiveByAccountId(account.id, clock.now())
+        }
+        assertEquals(0L, remainingAfterReuse, "재사용 탐지 예외에서도 패밀리 폐기가 롤백되지 않아야 한다.")
+        val rotatedWinner = succeeded.single().getOrThrow()
+        val error = assertFailsWith<ApiException> { refreshTokens.rotate(rotatedWinner.value) }
+        assertEquals(ErrorCode.AUTH_TOKEN_INVALID, error.errorCode)
     }
 
     @Test
@@ -138,89 +121,57 @@ class CoreWriteConcurrencyScenarioTest(
         clock.fix(now)
         val account = createAccount("lease-race-user")
 
-        val workerCount = 8
-        val ready = CountDownLatch(workerCount)
-        val start = CountDownLatch(1)
-        val executor = Executors.newFixedThreadPool(workerCount)
-        try {
-            val attempts = (1..workerCount).map { index ->
-                val ownerId = "worker-$index"
-                CompletableFuture.supplyAsync({
-                    ready.countDown()
-                    check(start.await(10, TimeUnit.SECONDS))
-                    ownerId to leaseService.tryAcquire(account.id, ownerId, now, Duration.ofSeconds(30))
-                }, executor)
-            }
-            assertTrue(ready.await(10, TimeUnit.SECONDS))
-            start.countDown()
-
-            val results = attempts.map { it.get(10, TimeUnit.SECONDS) }
-            val winners = results.filter { it.second }.map { it.first }
-            assertEquals(1, winners.size, "동시 작업권 획득에서는 정확히 한 워커만 성공해야 한다: $results")
-            val winner = winners.single()
-
-            // 만료 전에는 다른 워커가 획득할 수 없고, 비소유자의 release도 무시된다.
-            assertFalse(leaseService.tryAcquire(account.id, "intruder", now.plusSeconds(29), Duration.ofSeconds(30)))
-            leaseService.release(account.id, "intruder")
-            assertFalse(leaseService.tryAcquire(account.id, "intruder", now.plusSeconds(29), Duration.ofSeconds(30)))
-
-            // 만료 시각에 도달하면 다른 워커가 작업권을 인계받을 수 있다.
-            assertTrue(leaseService.tryAcquire(account.id, "takeover-worker", now.plusSeconds(30), Duration.ofSeconds(30)))
-            assertFalse(leaseService.tryAcquire(account.id, winner, now.plusSeconds(31), Duration.ofSeconds(30)))
-
-            // 소유자 해제 후 즉시 다른 워커가 획득할 수 있다.
-            leaseService.release(account.id, "takeover-worker")
-            assertTrue(leaseService.tryAcquire(account.id, "next-worker", now.plusSeconds(31), Duration.ofSeconds(30)))
-        } finally {
-            start.countDown()
-            executor.shutdownNow()
-            assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS))
+        val results = runConcurrently(8) { index ->
+            val ownerId = "worker-$index"
+            ownerId to leaseService.tryAcquire(account.id, ownerId, now, Duration.ofSeconds(30))
         }
+        val winners = results.filter { it.second }.map { it.first }
+        assertEquals(1, winners.size, "동시 작업권 획득에서는 정확히 한 워커만 성공해야 한다: $results")
+        val winner = winners.single()
+
+        // 만료 전에는 다른 워커가 획득할 수 없고, 비소유자의 release도 무시된다.
+        assertFalse(leaseService.tryAcquire(account.id, "intruder", now.plusSeconds(29), Duration.ofSeconds(30)))
+        leaseService.release(account.id, "intruder")
+        assertFalse(leaseService.tryAcquire(account.id, "intruder", now.plusSeconds(29), Duration.ofSeconds(30)))
+
+        // 만료 시각에 도달하면 다른 워커가 작업권을 인계받을 수 있다.
+        assertTrue(leaseService.tryAcquire(account.id, "takeover-worker", now.plusSeconds(30), Duration.ofSeconds(30)))
+        assertFalse(leaseService.tryAcquire(account.id, winner, now.plusSeconds(31), Duration.ofSeconds(30)))
+
+        // 소유자 해제 후 즉시 다른 워커가 획득할 수 있다.
+        leaseService.release(account.id, "takeover-worker")
+        assertTrue(leaseService.tryAcquire(account.id, "next-worker", now.plusSeconds(31), Duration.ofSeconds(30)))
     }
 
     @Test
-    fun `런타임 실행권 경합과 완료-outbox 깨우기 기록은 원자적으로 수행되고 중복 완료는 추가 깨우기를 만들지 않는다`() {
+    fun `런타임 실행권 경합과 동시 완료-outbox 깨우기 기록은 원자적으로 수행되고 중복 완료는 추가 깨우기를 만들지 않는다`() {
         val now = Instant.parse("2026-09-05T02:00:00Z")
         clock.fix(now)
         val fixture = createRuntimeWithPreparedAction("runtime-wake-race")
 
         // 4개 워커가 동시에 runtime.acquire를 시도하면 정확히 1개만 Acquired, 나머지는 Busy
         val workerCount = 4
-        val ready = CountDownLatch(workerCount)
-        val start = CountDownLatch(1)
-        val executor = Executors.newFixedThreadPool(workerCount)
-        val winnerExecution = try {
-            val attempts = List(workerCount) {
-                CompletableFuture.supplyAsync({
-                    ready.countDown()
-                    check(start.await(10, TimeUnit.SECONDS))
-                    runtime.acquire(fixture.accountId)
-                }, executor)
-            }
-            assertTrue(ready.await(10, TimeUnit.SECONDS))
-            start.countDown()
-
-            val results = attempts.map { it.get(10, TimeUnit.SECONDS) }
-            val acquired = results.filterIsInstance<TypedRuntimeAcquisition.Acquired>()
-            val busy = results.filterIsInstance<TypedRuntimeAcquisition.Busy>()
-            assertEquals(1, acquired.size, "동시 런타임 획득에서 정확히 하나만 실행권을 얻어야 한다.")
-            assertEquals(workerCount - 1, busy.size)
-            acquired.single().execution
-        } finally {
-            start.countDown()
-            executor.shutdownNow()
-            assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS))
+        val acquireResults = runConcurrently(workerCount) {
+            runtime.acquire(fixture.accountId)
         }
+        val acquired = acquireResults.filterIsInstance<TypedRuntimeAcquisition.Acquired>()
+        val busy = acquireResults.filterIsInstance<TypedRuntimeAcquisition.Busy>()
+        assertEquals(1, acquired.size, "동시 런타임 획득에서 정확히 하나만 실행권을 얻어야 한다.")
+        assertEquals(workerCount - 1, busy.size)
+        val winnerExecution = acquired.single().execution
 
-        // 전송 시작 후 ActionSucceeded + 미래 convergenceRecheckAt 완료 -> 상태·해제·두 outbox 행이 원자 커밋
+        // 전송 시작 후 2개 스레드가 같은 실행권으로 동시에 complete를 호출해도 1건만 반영되고 outbox 행이 중복되지 않는다.
         assertIs<TypedRuntimeSubmission.Started>(runtime.beginSubmission(winnerExecution))
         val probeAt = now.plusSeconds(15)
-        val firstCompletion = runtime.complete(
-            winnerExecution,
-            TypedRuntimeOutcome.ActionSucceeded("TYPED_ACTION_COMPLETED"),
-            convergenceRecheckAt = probeAt,
-        )
-        assertTrue(firstCompletion.applied)
+        val completionResults = runConcurrently(2) {
+            runtime.complete(
+                winnerExecution,
+                TypedRuntimeOutcome.ActionSucceeded("TYPED_ACTION_COMPLETED"),
+                convergenceRecheckAt = probeAt,
+            )
+        }
+        assertEquals(1, completionResults.count { it.applied }, "동시 완료 경합에서는 정확히 하나만 반영되어야 한다.")
+        assertEquals(1, completionResults.count { !it.applied }, "나머지 동시 완료 호출은 무시되어야 한다.")
 
         val actionStatus = jdbc.queryForObject(
             "select status from typed_automation_action_runs where id = ?",
@@ -236,11 +187,11 @@ class CoreWriteConcurrencyScenarioTest(
         val allWakes = outboxQueries.findUnpublished(probeAt, topics = setOf(AutomationOutboxService.WAKEUP_TOPIC))
             .filter { it.account.id == fixture.accountId }
         assertEquals(1, immediateWakes.size)
-        assertEquals(2, allWakes.size, "즉시 깨우기와 미래 수렴 재확인 깨우기가 서로 덮어쓰지 않고 함께 기록되어야 한다.")
+        assertEquals(2, allWakes.size, "즉시 깨우기와 미래 수렴 재확인 깨우기가 서로 덮어쓰지 않고 중복 없이 기록되어야 한다.")
         val reasons = allWakes.map { mapper.readTree(it.payload)["reason"].asString() }.toSet()
         assertEquals(setOf("TYPED_ACTION_COMPLETED", "TYPED_CONVERGENCE_PROBE"), reasons)
 
-        // 같은 실행권으로 중복 complete 호출 시 반영되지 않으며 추가 outbox 행을 만들지 않는다.
+        // 완료 후 같은 실행권으로 지연 중복 complete를 호출해도 반영되지 않으며 추가 outbox 행을 만들지 않는다.
         val duplicate = runtime.complete(
             winnerExecution,
             TypedRuntimeOutcome.ActionSucceeded("DUPLICATE_WAKE"),
@@ -266,6 +217,28 @@ class CoreWriteConcurrencyScenarioTest(
             .filter { it.account.id == fixture.accountId }
             .count { mapper.readTree(it.payload)["reason"].asString() == "TYPED_NEXT_ROUND" }
         assertEquals(1, roundWakeCount)
+    }
+
+    private fun <T> runConcurrently(workerCount: Int, task: (workerIndex: Int) -> T): List<T> {
+        val ready = CountDownLatch(workerCount)
+        val start = CountDownLatch(1)
+        val executor = Executors.newFixedThreadPool(workerCount)
+        return try {
+            val futures = (1..workerCount).map { index ->
+                CompletableFuture.supplyAsync({
+                    ready.countDown()
+                    check(start.await(10, TimeUnit.SECONDS))
+                    task(index)
+                }, executor)
+            }
+            assertTrue(ready.await(10, TimeUnit.SECONDS))
+            start.countDown()
+            futures.map { it.get(10, TimeUnit.SECONDS) }
+        } finally {
+            start.countDown()
+            executor.shutdownNow()
+            assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS))
+        }
     }
 
     private fun createAccount(loginId: String): HofAccountEntity = requireNotNull(
