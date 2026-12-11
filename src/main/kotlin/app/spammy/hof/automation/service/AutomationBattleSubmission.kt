@@ -7,9 +7,10 @@ import app.spammy.hof.battle.service.BattleNotSubmittedException
 import app.spammy.hof.battle.service.SharedBattleCooldownRejectedException
 import app.spammy.hof.common.error.ApiException
 import app.spammy.hof.common.error.ErrorCode
+import app.spammy.hof.common.time.TimeProvider
 import app.spammy.hof.external.client.HofAutomationDeferredException
 import app.spammy.hof.external.model.HofRequestOrigin
-import java.time.LocalDate
+import java.time.ZoneId
 import org.springframework.stereotype.Service
 
 sealed interface AutomationBattleSubmissionResult {
@@ -35,6 +36,7 @@ class AutomationBattleSubmission(
     private val battleRunService: BattleRunService,
     private val sessionRecovery: HofSessionRecoveryExecutor,
     private val battleOutcomeReconciler: BattleOutcomeReconciler,
+    private val timeProvider: TimeProvider,
 ) {
     fun submit(
         accountId: Long,
@@ -101,7 +103,7 @@ class AutomationBattleSubmission(
         }
         val probe = BattleMapAutomationAction(
             accountId = accountId,
-            progressDate = LocalDate.now(),
+            progressDate = timeProvider.now().atZone(KOREA_ZONE).toLocalDate(),
             categoryId = request.categoryId,
             mapCode = request.mapCode,
             presetMode = app.spammy.hof.automation.entity.PresetSelectionMode.EXPLICIT,
@@ -137,4 +139,8 @@ class AutomationBattleSubmission(
         val resultIdentity: String,
         val outcomes: List<BattleAutomationRoundOutcome>,
     )
+
+    private companion object {
+        val KOREA_ZONE: ZoneId = ZoneId.of("Asia/Seoul")
+    }
 }

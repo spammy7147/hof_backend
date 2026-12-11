@@ -59,6 +59,7 @@ class BattleLogController(
         @CurrentAccountId accountId: Long,
         @RequestParam(defaultValue = "DAY") adventurePeriod: AdventureMapStatsPeriod,
         @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) date: LocalDate? = null,
+        @RequestParam(defaultValue = "true") includeFundsSummary: Boolean = true,
     ): BattleStatsResponse =
-        battleLogService.summarize(accountId, adventurePeriod, date)
+        battleLogService.summarize(accountId, adventurePeriod, date, includeFundsSummary)
 }

@@ -49,6 +49,26 @@ class DeferredHomeObservations(
         return observation.requestStartedAt.takeIf { observation.roster != null }
     }
 
+    /** 상태·통행증을 이미 동기 반영한 호출자가 캐릭터 명단 관측만 비동기로 위임한다. */
+    fun submitRoster(
+        accountId: Long,
+        roster: List<HofCharacter>,
+        requestStartedAt: Instant,
+        responseObservedAt: Instant,
+        lastHofLoginAt: Instant?,
+    ): Instant {
+        val timing = ObservationTiming(
+            requestStartedAt = requestStartedAt,
+            responseObservedAt = responseObservedAt,
+            lastHofLoginAt = lastHofLoginAt,
+            queuedAt = System.nanoTime(),
+            requestId = MDC.get("requestId"),
+        )
+        val incoming = PendingObservations(status = null, pass = null, roster = Projection(timing, roster))
+        pending.merge(accountId, incoming, PendingObservations::merge)
+        return requestStartedAt
+    }
+
     fun isRosterPending(accountId: Long): Boolean = pending[accountId]?.roster != null
 
     private fun reconcilePending() {
@@ -152,10 +172,20 @@ class DeferredHomeObservations(
 
     private data class Projection<T>(val timing: ObservationTiming, val value: T)
 
-    private class ObservationTiming(observation: DeferredHomeObservation, val queuedAt: Long, val requestId: String?) {
-        val requestStartedAt = observation.requestStartedAt
-        val responseObservedAt = observation.responseObservedAt
-        val lastHofLoginAt = observation.lastHofLoginAt
+    private class ObservationTiming(
+        val requestStartedAt: Instant,
+        val responseObservedAt: Instant,
+        val lastHofLoginAt: Instant?,
+        val queuedAt: Long,
+        val requestId: String?,
+    ) {
+        constructor(observation: DeferredHomeObservation, queuedAt: Long, requestId: String?) : this(
+            requestStartedAt = observation.requestStartedAt,
+            responseObservedAt = observation.responseObservedAt,
+            lastHofLoginAt = observation.lastHofLoginAt,
+            queuedAt = queuedAt,
+            requestId = requestId,
+        )
 
         fun isNewerThan(other: ObservationTiming?): Boolean = other == null || requestStartedAt.isAfter(other.requestStartedAt)
     }

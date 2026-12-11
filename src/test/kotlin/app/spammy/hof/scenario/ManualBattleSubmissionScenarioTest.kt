@@ -8,8 +8,11 @@ import app.spammy.hof.battle.entity.BattleMapEntity
 import app.spammy.hof.battle.model.BattleMapKeyMode
 import app.spammy.hof.character.entity.CharacterEntity
 import app.spammy.hof.external.client.HofGateway
+import app.spammy.hof.external.model.HofBattleResult
 import app.spammy.hof.external.model.HofHttpResponse
 import app.spammy.hof.external.model.HofRequest
+import app.spammy.hof.external.parser.BattleResultParser
+import app.spammy.hof.town.common.service.AccountHofMutationFence
 import jakarta.persistence.EntityManager
 import java.io.IOException
 import java.time.Instant
@@ -18,7 +21,10 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
@@ -45,6 +51,8 @@ class ManualBattleSubmissionScenarioTest(
     @Autowired private val transaction: TransactionTemplate,
     @Autowired private val tokens: JwtTokenService,
     @Autowired private val gateway: BattleGateway,
+    @Autowired private val mutationFence: AccountHofMutationFence,
+    @Autowired private val parser: ObservableBattleResultParser,
 ) {
     @Test
     fun `패턴 불러오기 요청이 실패하면 전투 미제출을 알리고 원본 전투 요청을 보내지 않는다`() {
@@ -96,6 +104,37 @@ class ManualBattleSubmissionScenarioTest(
         assertEquals(listOf("load:2", "battle", "battle", "load:2", "battle"), gateway.steps(first))
     }
 
+    @Test
+    fun `전투 제출 동안에는 계정 변경 잠금을 유지하고 결과 파싱과 로그 저장 시점에는 잠금을 해제한다`() {
+        val mapCode = "manual-fence-scope"
+        val accountId = prepareBattles(mapCode, accountCount = 1).single()
+        val checker = Executors.newSingleThreadExecutor()
+        val fenceFreeDuringBattleSubmit = AtomicBoolean(true)
+        val fenceFreeDuringParse = AtomicBoolean(false)
+        try {
+            gateway.onBattleSubmit[accountId] = {
+                val acquiredByOtherThread = checker.submit<Boolean> {
+                    mutationFence.tryExecuteChange(accountId) { false }
+                }.get(5, SECONDS)
+                fenceFreeDuringBattleSubmit.set(acquiredByOtherThread)
+            }
+            parser.onParseAll = {
+                val acquiredByOtherThread = checker.submit<Boolean> {
+                    mutationFence.tryExecuteChange(accountId) { false }
+                }.get(5, SECONDS)
+                fenceFreeDuringParse.set(acquiredByOtherThread)
+            }
+            runBattle(accountId, mapCode).andExpect(status().isOk)
+            assertFalse(fenceFreeDuringBattleSubmit.get(), "HOF 전투 제출 중에는 mutationFence를 점유해야 한다")
+            assertTrue(fenceFreeDuringParse.get(), "전투 결과 파싱과 로그 저장은 mutationFence 밖에서 실행되어야 한다")
+        } finally {
+            gateway.onBattleSubmit.remove(accountId)
+            parser.onParseAll = null
+            checker.shutdown()
+            check(checker.awaitTermination(5, SECONDS))
+        }
+    }
+
     private fun runBattle(accountId: Long, mapCode: String): ResultActions =
         mvc.perform(
             post("/api/battles/run")
@@ -136,6 +175,7 @@ class ManualBattleSubmissionScenarioTest(
     class BattleGateway : HofGateway {
         val failingAccounts = ConcurrentHashMap.newKeySet<Long>()
         val holds = ConcurrentHashMap<Long, PatternHold>()
+        val onBattleSubmit = ConcurrentHashMap<Long, () -> Unit>()
         private val requests = ConcurrentHashMap<Long, CopyOnWriteArrayList<String>>()
 
         fun steps(accountId: Long): List<String> = requests[accountId]?.toList().orEmpty()
@@ -162,12 +202,24 @@ class ManualBattleSubmissionScenarioTest(
             }
             check("monster_battle" in fields)
             steps += "battle"
+            onBattleSubmit[accountId]?.invoke()
             return HofHttpResponse(200, request.url, """<div id="menu2"></div>전투 결과""", emptyMap())
+        }
+    }
+
+    class ObservableBattleResultParser : BattleResultParser() {
+        @Volatile
+        var onParseAll: (() -> Unit)? = null
+
+        override fun parseAll(html: String, playerName: String?, baseUrl: String): List<HofBattleResult> {
+            onParseAll?.invoke()
+            return super.parseAll(html, playerName, baseUrl)
         }
     }
 
     @TestConfiguration(proxyBeanMethods = false)
     class Config {
         @Bean @Primary fun battleGateway() = BattleGateway()
+        @Bean @Primary fun observableBattleResultParser() = ObservableBattleResultParser()
     }
 }

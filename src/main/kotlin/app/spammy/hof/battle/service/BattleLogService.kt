@@ -216,6 +216,7 @@ class BattleLogService(
         accountId: Long,
         adventurePeriod: AdventureMapStatsPeriod = AdventureMapStatsPeriod.DAY,
         date: LocalDate? = null,
+        includeFundsSummary: Boolean = true,
     ): BattleStatsResponse {
         val now = timeProvider.now()
         val zone = ZoneId.of("Asia/Seoul")
@@ -228,14 +229,24 @@ class BattleLogService(
             AdventureMapStatsPeriod.WEEK -> periods.week
             AdventureMapStatsPeriod.MONTH -> periods.month
         }
+        val fundsSummary = if (includeFundsSummary) {
+            battleLogQueryRepository.summarizeFundsAndBattles(
+                accountId = accountId,
+                daySince = periods.day,
+                weekSince = periods.week,
+                monthSince = periods.month,
+            )
+        } else {
+            null
+        }
         return BattleStatsResponse(
             accountId = accountId,
-            dailyFunds = battleLogQueryRepository.sumFundsSince(accountId, periods.day),
-            weeklyFunds = battleLogQueryRepository.sumFundsSince(accountId, periods.week),
-            monthlyFunds = battleLogQueryRepository.sumFundsSince(accountId, periods.month),
-            dailyBattles = battleLogQueryRepository.countBattlesSince(accountId, periods.day),
-            weeklyBattles = battleLogQueryRepository.countBattlesSince(accountId, periods.week),
-            monthlyBattles = battleLogQueryRepository.countBattlesSince(accountId, periods.month),
+            dailyFunds = fundsSummary?.dailyFunds ?: 0L,
+            weeklyFunds = fundsSummary?.weeklyFunds ?: 0L,
+            monthlyFunds = fundsSummary?.monthlyFunds ?: 0L,
+            dailyBattles = fundsSummary?.dailyBattles ?: 0L,
+            weeklyBattles = fundsSummary?.weeklyBattles ?: 0L,
+            monthlyBattles = fundsSummary?.monthlyBattles ?: 0L,
             adventureMapOutcomes = battleLogQueryRepository.findAdventureMapOutcomeStats(accountId, adventureSince, date?.plusDays(1)?.atStartOfDay(zone)?.toInstant())
                 .groupBy { stats -> stats.categoryId to stats.mapCode }
                 .map { (identity, entries) ->
@@ -259,7 +270,48 @@ class BattleLogService(
     }
 
     private fun BattleLogReadModel.toResponse(): BattleLogResponse =
-        log.toResponse(participants = participants, loots = loots)
+        BattleLogResponse(
+            id = log.id,
+            accountId = log.accountId,
+            categoryId = log.categoryIdSnapshot,
+            mapCode = log.mapCodeSnapshot,
+            mapName = log.mapNameSnapshot,
+            characterIds = participants.map { participant -> participant.hofCharacterIdSnapshot },
+            characterNames = participants.map { participant -> participant.characterNameSnapshot },
+            outcome = log.outcome,
+            title = log.title,
+            turns = log.turns,
+            funds = log.funds,
+            experience = log.experience,
+            loots = loots.map { loot -> BattleLootResponse(name = loot.rawText) },
+            quest = log.quest,
+            enemy = BattleSideResponse.from(
+                HofBattleSide(
+                    hpCurrent = log.enemyHpCurrent,
+                    hpMax = log.enemyHpMax,
+                    survivorsAlive = log.enemySurvivorsAlive,
+                    survivorsMax = log.enemySurvivorsMax,
+                    totalDamage = log.enemyTotalDamage,
+                    turnCurrent = log.enemyTurnCurrent,
+                    turnMax = log.enemyTurnMax,
+                ),
+            ),
+            ally = BattleSideResponse.from(
+                HofBattleSide(
+                    hpCurrent = log.allyHpCurrent,
+                    hpMax = log.allyHpMax,
+                    survivorsAlive = log.allySurvivorsAlive,
+                    survivorsMax = log.allySurvivorsMax,
+                    totalDamage = log.allyTotalDamage,
+                    turnCurrent = log.allyTurnCurrent,
+                    turnMax = log.allyTurnMax,
+                ),
+            ),
+            rawLogUrl = log.rawLogUrl,
+            createdAt = log.createdAt.toString(),
+            hasArchivedHtml = log.hasArchivedHtml,
+            detailArchiveStatus = log.detailArchiveStatus,
+        )
 
     /** 정규화된 부모와 자식 행을 기존 앱 배열 응답 형태로 변환한다. */
     private fun BattleLogEntity.toResponse(

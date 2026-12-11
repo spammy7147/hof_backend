@@ -274,11 +274,35 @@ class TypedAutomationQueryRepository(
             .where(unionAutomationMapEntity.entry.id.eq(entryId))
             .orderBy(unionAutomationMapEntity.executionOrder.asc(), unionAutomationMapEntity.id.asc()).fetch()
 
+    fun findUnionSettingsByEntryIds(entryIds: Collection<Long>): List<UnionAutomationMapEntity> {
+        if (entryIds.isEmpty()) return emptyList()
+        return queryFactory.selectFrom(unionAutomationMapEntity)
+            .leftJoin(unionAutomationMapEntity.partyPreset, partyPresetEntity).fetchJoin()
+            .where(unionAutomationMapEntity.entry.id.`in`(entryIds.toSet()))
+            .orderBy(
+                unionAutomationMapEntity.entry.id.asc(),
+                unionAutomationMapEntity.executionOrder.asc(),
+                unionAutomationMapEntity.id.asc(),
+            ).fetch()
+    }
+
     fun findRaidTargets(entryId: Long): List<RaidAutomationTargetEntity> =
         queryFactory.selectFrom(raidAutomationTargetEntity)
             .leftJoin(raidAutomationTargetEntity.partyPreset, partyPresetEntity).fetchJoin()
             .where(raidAutomationTargetEntity.entry.id.eq(entryId))
             .orderBy(raidAutomationTargetEntity.executionOrder.asc(), raidAutomationTargetEntity.id.asc()).fetch()
+
+    fun findRaidTargetsByEntryIds(entryIds: Collection<Long>): List<RaidAutomationTargetEntity> {
+        if (entryIds.isEmpty()) return emptyList()
+        return queryFactory.selectFrom(raidAutomationTargetEntity)
+            .leftJoin(raidAutomationTargetEntity.partyPreset, partyPresetEntity).fetchJoin()
+            .where(raidAutomationTargetEntity.entry.id.`in`(entryIds.toSet()))
+            .orderBy(
+                raidAutomationTargetEntity.entry.id.asc(),
+                raidAutomationTargetEntity.executionOrder.asc(),
+                raidAutomationTargetEntity.id.asc(),
+            ).fetch()
+    }
 
     fun findFishingSetting(entryId: Long): FishingAutomationSettingEntity? =
         queryFactory.selectFrom(fishingAutomationSettingEntity)
@@ -290,6 +314,18 @@ class TypedAutomationQueryRepository(
             .leftJoin(fishingAutomationMapEntity.partyPreset, partyPresetEntity).fetchJoin()
             .where(fishingAutomationMapEntity.entry.id.eq(entryId))
             .orderBy(fishingAutomationMapEntity.executionOrder.asc(), fishingAutomationMapEntity.id.asc()).fetch()
+
+    fun findFishingMapsByEntryIds(entryIds: Collection<Long>): List<FishingAutomationMapEntity> {
+        if (entryIds.isEmpty()) return emptyList()
+        return queryFactory.selectFrom(fishingAutomationMapEntity)
+            .leftJoin(fishingAutomationMapEntity.partyPreset, partyPresetEntity).fetchJoin()
+            .where(fishingAutomationMapEntity.entry.id.`in`(entryIds.toSet()))
+            .orderBy(
+                fishingAutomationMapEntity.entry.id.asc(),
+                fishingAutomationMapEntity.executionOrder.asc(),
+                fishingAutomationMapEntity.id.asc(),
+            ).fetch()
+    }
 
     fun findRotationState(entryId: Long): AutomationRotationStateEntity? =
         queryFactory.selectFrom(automationRotationStateEntity)

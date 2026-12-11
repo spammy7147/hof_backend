@@ -17,7 +17,7 @@ import app.spammy.hof.external.parser.LoginStateParser
 import app.spammy.hof.town.common.service.AccountHofMutationFence
 import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Service
-import org.springframework.transaction.annotation.Transactional
+import org.springframework.transaction.support.TransactionTemplate
 
 @Service
 /**
@@ -38,6 +38,7 @@ class HofAccountService(
     private val accountGateway: AccountHofGateway,
     private val loginStateParser: LoginStateParser,
     private val timeProvider: TimeProvider,
+    private val transactionTemplate: TransactionTemplate,
     private val mutationFence: AccountHofMutationFence = AccountHofMutationFence(),
 ) {
     private val log = LoggerFactory.getLogger(HofAccountService::class.java)
@@ -47,7 +48,6 @@ class HofAccountService(
      *
      * 없는 ID는 원격 요청 전에 durable identity를 만들고, 입력한 비밀번호는 로그인 성공 후에만 저장한다.
      */
-    @Transactional
     fun authenticate(loginId: String, password: String): HofAccountEntity {
         val trimmedLoginId = loginId.trim()
         if (trimmedLoginId.isBlank() || password.isBlank()) {
@@ -59,7 +59,6 @@ class HofAccountService(
         return loginAccount(account, password, HofRequestOrigin.INTERACTIVE)
     }
 
-    @Transactional
     fun reauthenticate(
         accountId: Long,
         origin: HofRequestOrigin = HofRequestOrigin.INTERACTIVE,
@@ -111,35 +110,37 @@ class HofAccountService(
             log.warn("HOF login failed accountId={} loginId={}", account.id, account.loginId)
             throw ApiException(ErrorCode.HOF_LOGIN_FAILED, "HOF 로그인에 실패했습니다.")
         }
-        mutationFence.invalidateAfterCompletion(account.id)
-        accountGateway.observe(account.id, loginResponse, loginRequestStartedAt, loginResponseObservedAt)
 
-        val managedAccount = accountQueryRepository.findByIdForUpdate(account.id)
-            ?: throw ApiException(ErrorCode.RESOURCE_NOT_FOUND, "HOF 계정을 찾지 못했습니다.")
-        val now = timeProvider.now()
         val cookies = initialResponse.setCookies + loginResponse.setCookies
-        val existingCookies = cookieQueryRepository.findByAccountId(managedAccount.id)
-        cookieRepository.deleteAll(existingCookies)
-        cookieRepository.flush()
-        log.info("HOF cookies cleared accountId={}", account.id)
-        cookies.forEach { (name, value) ->
-            cookieRepository.save(
-                HofCookieEntity(
-                    account = managedAccount,
-                    name = name,
-                    value = cookieCipher.encrypt(value),
-                    domain = "hof.zerosic.com",
-                    path = "/",
-                    updatedAt = now,
-                ),
-            )
-        }
-        log.info("HOF cookies stored accountId={} cookieNames={}", account.id, cookies.keys.sorted())
-        managedAccount.encryptedPassword = credentialCipher.encrypt(submittedPassword)
-        managedAccount.lastLoginAt = now
-        accountRepository.save(managedAccount)
-        log.info("HOF login success accountId={} cookieCount={}", managedAccount.id, cookies.size)
-
+        val managedAccount = requireNotNull(transactionTemplate.execute {
+            mutationFence.invalidateAfterCompletion(account.id)
+            val locked = accountQueryRepository.findByIdForUpdate(account.id)
+                ?: throw ApiException(ErrorCode.RESOURCE_NOT_FOUND, "HOF 계정을 찾지 못했습니다.")
+            val now = timeProvider.now()
+            val existingCookies = cookieQueryRepository.findByAccountId(locked.id)
+            cookieRepository.deleteAll(existingCookies)
+            cookieRepository.flush()
+            log.info("HOF cookies cleared accountId={}", account.id)
+            cookies.forEach { (name, value) ->
+                cookieRepository.save(
+                    HofCookieEntity(
+                        account = locked,
+                        name = name,
+                        value = cookieCipher.encrypt(value),
+                        domain = "hof.zerosic.com",
+                        path = "/",
+                        updatedAt = now,
+                    ),
+                )
+            }
+            log.info("HOF cookies stored accountId={} cookieNames={}", account.id, cookies.keys.sorted())
+            locked.encryptedPassword = credentialCipher.encrypt(submittedPassword)
+            locked.lastLoginAt = now
+            accountRepository.save(locked)
+            log.info("HOF login success accountId={} cookieCount={}", locked.id, cookies.size)
+            locked
+        })
+        accountGateway.observe(account.id, loginResponse, loginRequestStartedAt, loginResponseObservedAt)
         return managedAccount
     }
 }

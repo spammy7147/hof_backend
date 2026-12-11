@@ -81,8 +81,12 @@ class AutomationPresetService(
 
     @Transactional
     fun delete(accountId: Long, presetId: Long): List<AutomationPresetResponse> {
-        accounts.findByIdForUpdate(accountId) ?: missing()
-        commands.delete(queries.findOwned(accountId, presetId) ?: missing())
+        val account = accounts.findByIdForUpdate(accountId) ?: missing()
+        val preset = queries.findOwned(accountId, presetId) ?: missing()
+        if (account.appliedAutomationPresetId == preset.id) {
+            account.appliedAutomationPresetId = null
+        }
+        commands.delete(preset)
         commands.flush()
         return summaries(accountId)
     }
@@ -99,9 +103,11 @@ class AutomationPresetService(
         requireRevision(preset, revision)
         val runtime = typed.lockRuntimeState(accountId)
         val saved = mapper.readValue(preset.settingsJson, AutomationPresetSettings::class.java).forStorage().entries
-        val current = settings.getTyped(accountId).entries
+        val currentAggregate = settings.getTyped(accountId)
+        val current = currentAggregate.entries
         val currentSettings = AutomationPresetSettings.from(current).entries
-        val activationOnly = saved.map { it.copy(enabled = false) } == currentSettings.map { it.copy(enabled = false) }
+        val activationOnly = saved.map { it.copy(sourceEntryId = 0, enabled = false) } ==
+            currentSettings.map { it.copy(sourceEntryId = 0, enabled = false) }
         if (!activationOnly && (runtime != null && (runtime.lifecycleStatus !in setOf(TypedAutomationLifecycle.PAUSED, TypedAutomationLifecycle.STOPPED)
                 || runtime.resumeAfterAuth || runtime.leaseUntil?.isAfter(clock.now()) == true)
             || typed.findActiveTypedAction(accountId) != null || queries.hasExecutionLease(accountId, clock.now()))) {
@@ -109,9 +115,13 @@ class AutomationPresetService(
         }
         val response = if (activationOnly) {
             // 실행 중 켜기·끄기는 기존 항목 변경 경로만 사용하고 구성·진행 중인 행동을 재생성하지 않는다.
-            saved.zip(current).filter { (entry, target) -> entry.enabled != target.enabled }
-                .forEach { (entry, target) -> restoreEntry(accountId, target, entry) }
-            settings.getTyped(accountId)
+            val toggled = saved.zip(current).filter { (entry, target) -> entry.enabled != target.enabled }
+            if (toggled.isEmpty()) {
+                currentAggregate
+            } else {
+                toggled.forEach { (entry, target) -> restoreEntrySilent(accountId, target.id, target.settingsRevision, entry) }
+                settings.finalizeBatchSettingsUpdate(accountId)
+            }
         } else {
             replaceConfiguration(accountId, saved, current)
         }
@@ -133,36 +143,60 @@ class AutomationPresetService(
                 ?: current.firstOrNull { it.type == entry.type && it.type !in MAP_GROUP_TYPES }
         }
         val retainedIds = retained.mapNotNull { it?.id }.toSet()
-        current.filter { it.id !in retainedIds }.forEach { settings.deleteEntry(accountId, it.id, it.settingsRevision) }
+        val revisions = current.associate { it.id to it.settingsRevision }.toMutableMap()
+        current.filter { it.id !in retainedIds }.forEach { settings.deleteEntrySilent(accountId, it.id, it.settingsRevision) }
         // 묶음 간 맵 배치가 달라져도 중간 중복 없이 같은 트랜잭션에서 교체한다.
         retained.filterNotNull().forEach { entry ->
             when (entry.type) {
-                AutomationType.BATTLE_MAP -> settings.updateBattleMapGroup(accountId, entry.id,
-                    UpdateBattleMapGroupRequest(entry.settingsRevision, entry.displayName, false, emptyList()))
-                AutomationType.ADVENTURE_MAP -> settings.updateAdventureMapGroup(accountId, entry.id,
-                    UpdateAdventureMapGroupRequest(entry.settingsRevision, entry.displayName, false, emptyList()))
+                AutomationType.BATTLE_MAP -> {
+                    val updated = settings.updateBattleMapGroupSilent(
+                        accountId,
+                        entry.id,
+                        UpdateBattleMapGroupRequest(entry.settingsRevision, entry.displayName, false, emptyList()),
+                    )
+                    revisions[entry.id] = updated.settingsRevision.toString()
+                }
+                AutomationType.ADVENTURE_MAP -> {
+                    val updated = settings.updateAdventureMapGroupSilent(
+                        accountId,
+                        entry.id,
+                        UpdateAdventureMapGroupRequest(entry.settingsRevision, entry.displayName, false, emptyList()),
+                    )
+                    revisions[entry.id] = updated.settingsRevision.toString()
+                }
                 else -> Unit
             }
         }
         val targetIds = saved.mapIndexed { index, entry ->
-            val target = retained[index]?.let { old -> settings.getTyped(accountId).entries.single { it.id == old.id } }
-                ?: settings.createEntry(accountId, CreateAutomationEntryRequest(entry.type)).entries.last()
-            restoreEntry(accountId, target, entry)
-            target.id
+            val retainedEntry = retained[index]
+            val (targetId, targetRevision) = if (retainedEntry != null) {
+                retainedEntry.id to revisions.getValue(retainedEntry.id)
+            } else {
+                val created = settings.createEntrySilent(accountId, CreateAutomationEntryRequest(entry.type))
+                created.id to created.settingsRevision.toString()
+            }
+            restoreEntrySilent(accountId, targetId, targetRevision, entry)
+            targetId
         }
-        return settings.reorderEntries(accountId, ReorderAutomationEntriesRequest(targetIds))
+        settings.reorderEntriesSilent(accountId, ReorderAutomationEntriesRequest(targetIds))
+        return settings.finalizeBatchSettingsUpdate(accountId)
     }
 
-    private fun restoreEntry(accountId: Long, target: TypedAutomationEntryResponse, saved: AutomationPresetEntry) {
-        when (val request = saved.toSettingsRequest(target.settingsRevision)) {
-            is UpdateColosseumAutomationRequest -> settings.updateColosseum(accountId, request)
-            is UpdateQuestAutomationRequest -> settings.updateQuest(accountId, request)
-            is UpdateHomeQuestAutomationRequest -> settings.updateHomeQuests(accountId, request)
-            is UpdateBattleMapGroupRequest -> settings.updateBattleMapGroup(accountId, target.id, request)
-            is UpdateAdventureMapGroupRequest -> settings.updateAdventureMapGroup(accountId, target.id, request)
-            is UpdateFishingAutomationRequest -> settings.updateFishing(accountId, request)
-            is UpdateUnionAutomationRequest -> settings.updateUnion(accountId, request)
-            is UpdateRaidAutomationRequest -> settings.updateRaid(accountId, request)
+    private fun restoreEntrySilent(
+        accountId: Long,
+        targetId: Long,
+        settingsRevision: String,
+        saved: AutomationPresetEntry,
+    ) {
+        when (val request = saved.toSettingsRequest(settingsRevision)) {
+            is UpdateColosseumAutomationRequest -> settings.updateColosseumSilent(accountId, request)
+            is UpdateQuestAutomationRequest -> settings.updateQuestSilent(accountId, request)
+            is UpdateHomeQuestAutomationRequest -> settings.updateHomeQuestsSilent(accountId, request)
+            is UpdateBattleMapGroupRequest -> settings.updateBattleMapGroupSilent(accountId, targetId, request)
+            is UpdateAdventureMapGroupRequest -> settings.updateAdventureMapGroupSilent(accountId, targetId, request)
+            is UpdateFishingAutomationRequest -> settings.updateFishingSilent(accountId, request)
+            is UpdateUnionAutomationRequest -> settings.updateUnionSilent(accountId, request)
+            is UpdateRaidAutomationRequest -> settings.updateRaidSilent(accountId, request)
         }
     }
 

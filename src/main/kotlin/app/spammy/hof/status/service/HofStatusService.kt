@@ -17,8 +17,8 @@ import app.spammy.hof.external.parser.LoginStateParser
 import app.spammy.hof.status.dto.HofStatusResponse
 import java.time.temporal.ChronoUnit
 import org.slf4j.LoggerFactory
+import org.springframework.beans.factory.ObjectProvider
 import org.springframework.stereotype.Service
-import org.springframework.transaction.annotation.Transactional
 
 @Service
 /**
@@ -35,13 +35,16 @@ class HofStatusService(
     private val characterQueryRepository: CharacterQueryRepository,
     private val timeProvider: TimeProvider,
     private val rosterObservations: CharacterRosterObservationService,
+    private val deferredHomeObservations: ObjectProvider<DeferredHomeObservations>,
 ) {
     private val log = LoggerFactory.getLogger(HofStatusService::class.java)
 
     /**
      * 저장된 HOF 쿠키로 홈 페이지를 호출하고 플레이어명, Funds, Time, Work, Auction을 파싱한다.
+     *
+     * 상태·통행증 관측은 즉시 반영해 통행증 갱신 호출자가 최신 값을 읽을 수 있게 유지하고,
+     * 캐릭터 명단 반영만 [DeferredHomeObservations]에 위임해 계정 잠금 대기를 피한다.
      */
-    @Transactional(readOnly = true)
     fun fetch(
         accountId: Long,
         origin: HofRequestOrigin = HofRequestOrigin.INTERACTIVE,
@@ -61,8 +64,16 @@ class HofStatusService(
 
         log.info("HOF status requested accountId={} cookieNames={}", account.id, cookies.keys.sorted())
         val request = requestFactory.home(origin)
-        val deferred = if (deferHomeObservations) gateway.executeForHome(account.id, request, cookies) else null
-        val response = deferred?.response ?: gateway.execute(account.id, request, cookies)
+        val executed = gateway.executeForHome(account.id, request, cookies)
+        val response = executed.response
+        if (!deferHomeObservations) {
+            gateway.observeWithoutCharacterRoster(
+                accountId = account.id,
+                response = response,
+                requestStartedAt = executed.requestStartedAt,
+                responseObservedAt = executed.responseObservedAt,
+            )
+        }
         val loginState = loginStateParser.parse(response.body)
         if (!loginState.isLoggedIn) {
             log.warn("HOF status rejected accountId={} reason=session-expired status={}", account.id, response.statusCode)
@@ -76,11 +87,20 @@ class HofStatusService(
         val localByHofId = characterQueryRepository.findAllByAccountId(account.id).associateBy { it.hofCharacterId }
         val synchronizedCount = roster.count { localByHofId[it.id]?.detailSyncedAt != null }
         val completeStatus = statusParser.isComplete(parsed)
-        val authoritativeRoster = deferred != null && completeStatus && response.statusCode in 200..299 &&
+        val authoritativeRoster = completeStatus && response.statusCode in 200..299 &&
             loginState.hasCharacterLinks && rosterObservations.isHofHome(response.finalUrl) &&
             HofHtmlParser.hasCompletePageTerminator(response.body, response.finalUrl)
         // 보관·사라짐 기록은 남겨 두고, 현재 HOF 명단에서 상세가 없는 대상만 동기화한다.
-        val characterSyncRequired = (deferred == null || authoritativeRoster) && synchronizedCount != roster.size
+        val characterSyncRequired = (!deferHomeObservations || authoritativeRoster) && synchronizedCount != roster.size
+        if (!deferHomeObservations && authoritativeRoster) {
+            deferredHomeObservations.getObject().submitRoster(
+                accountId = account.id,
+                roster = roster,
+                requestStartedAt = executed.requestStartedAt.truncatedTo(ChronoUnit.MICROS),
+                responseObservedAt = executed.responseObservedAt,
+                lastHofLoginAt = account.lastLoginAt,
+            )
+        }
         log.info(
             "HOF status parsed accountId={} status={} playerName={} funds={} time={}/{} work={} auction={}",
             account.id,
@@ -106,16 +126,18 @@ class HofStatusService(
             characterSyncRequired = characterSyncRequired,
             observedAt = timeProvider.now(),
         )
-        val observation = deferred?.let {
+        val observation = if (deferHomeObservations) {
             DeferredHomeObservation(
                 status = parsed.takeIf { completeStatus },
                 html = response.body,
                 roster = roster.takeIf { authoritativeRoster },
                 // 완료 헤더의 DB 시각과 정확히 비교할 수 있도록 같은 정밀도를 사용한다.
-                requestStartedAt = it.requestStartedAt.truncatedTo(ChronoUnit.MICROS),
-                responseObservedAt = it.responseObservedAt,
+                requestStartedAt = executed.requestStartedAt.truncatedTo(ChronoUnit.MICROS),
+                responseObservedAt = executed.responseObservedAt,
                 lastHofLoginAt = account.lastLoginAt,
             )
+        } else {
+            null
         }
         return HofHomeStatus(status, observation)
     }

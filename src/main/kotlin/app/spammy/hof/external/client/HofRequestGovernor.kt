@@ -79,6 +79,7 @@ class HofRequestGovernor(
         val queuedAtNanos = System.nanoTime()
         acquireExecutionSlot(accountId, state, origin)
 
+        var slotReleased = false
         try {
             val requestStartedAtNanos = System.nanoTime()
             val response = try {
@@ -92,14 +93,15 @@ class HofRequestGovernor(
                     (System.nanoTime() - requestStartedAtNanos) / NANOS_PER_MILLISECOND,
                     error.javaClass.simpleName,
                 )
+                val nextAllowedAt = timeProvider.now().plus(properties.minimumIntervalFor(origin))
+                releaseExecutionSlot(state) {
+                    state.setNextAllowedAt(origin, nextAllowedAt)
+                }
+                slotReleased = true
                 throw error
-            } finally {
-                state.setNextAllowedAt(
-                    origin,
-                    timeProvider.now().plus(properties.minimumIntervalFor(origin)),
-                )
             }
 
+            val completedAt = timeProvider.now()
             val responseStatus = statusCode(response)
             log.info(
                 "HOF QUEUE accountId={} origin={} queueWaitMs={} durationMs={} status={}",
@@ -110,30 +112,48 @@ class HofRequestGovernor(
                 responseStatus,
             )
             if (origin == HofRequestOrigin.CAPTCHA) {
+                val nextAllowedAt = completedAt.plus(properties.minimumIntervalFor(origin))
+                releaseExecutionSlot(state) {
+                    state.setNextAllowedAt(origin, nextAllowedAt)
+                }
+                slotReleased = true
                 if (responseStatus == SERVICE_UNAVAILABLE) {
                     throw HofCaptchaRetryException()
                 }
                 return response
             }
             if (responseStatus != SERVICE_UNAVAILABLE) {
-                state.consecutiveServiceUnavailable = 0
-                state.cooldownUntil = null
+                val nextAllowedAt = completedAt.plus(properties.minimumIntervalFor(origin))
+                releaseExecutionSlot(state) {
+                    state.setNextAllowedAt(origin, nextAllowedAt)
+                    state.consecutiveServiceUnavailable = 0
+                    state.cooldownUntil = null
+                }
+                slotReleased = true
                 return response
             }
 
-            state.consecutiveServiceUnavailable += 1
-            val cooldown = if (state.consecutiveServiceUnavailable >= properties.longCooldownThreshold) {
-                properties.longCooldown
-            } else {
-                properties.shortCooldown
+            var retryAt = completedAt
+            var consecutiveFailures = 0
+            releaseExecutionSlot(state) {
+                state.consecutiveServiceUnavailable += 1
+                consecutiveFailures = state.consecutiveServiceUnavailable
+                val cooldown = if (consecutiveFailures >= properties.longCooldownThreshold) {
+                    properties.longCooldown
+                } else {
+                    properties.shortCooldown
+                }
+                retryAt = timeProvider.now().plus(cooldown)
+                state.cooldownUntil = retryAt
+                // 503 재시도 시각은 일반 origin 간격보다 우선한다. 공유 cooldown이 정확한 재개 시각을 통제한다.
+                state.setNextAllowedAt(origin, null)
             }
-            val retryAt = timeProvider.now().plus(cooldown)
-            state.cooldownUntil = retryAt
-            // 503 재시도 시각은 일반 origin 간격보다 우선한다. 공유 cooldown이 정확한 재개 시각을 통제한다.
-            state.setNextAllowedAt(origin, null)
-            throw unavailable(state, origin, retryAt, requestAttempted = true)
+            slotReleased = true
+            throw unavailable(consecutiveFailures, origin, retryAt, requestAttempted = true)
         } finally {
-            releaseExecutionSlot(state)
+            if (!slotReleased) {
+                releaseExecutionSlot(state)
+            }
         }
     }
 
@@ -185,12 +205,13 @@ class HofRequestGovernor(
         }
     }
 
-    private fun releaseExecutionSlot(state: AccountRequestState) {
+    private inline fun releaseExecutionSlot(state: AccountRequestState, update: () -> Unit = {}) {
         state.lock.lock()
         try {
+            update()
+        } finally {
             state.executing = false
             state.signalNextEligible()
-        } finally {
             state.lock.unlock()
         }
     }
@@ -204,13 +225,13 @@ class HofRequestGovernor(
         if (origin == HofRequestOrigin.CAPTCHA) return
         val retryAt = state.cooldownUntil ?: return
         if (timeProvider.now().isBefore(retryAt)) {
-            throw unavailable(state, origin, retryAt, requestAttempted = false)
+            throw unavailable(state.consecutiveServiceUnavailable, origin, retryAt, requestAttempted = false)
         }
         state.cooldownUntil = null
     }
 
     private fun unavailable(
-        state: AccountRequestState,
+        consecutiveFailures: Int,
         origin: HofRequestOrigin,
         retryAt: Instant,
         requestAttempted: Boolean,
@@ -219,7 +240,7 @@ class HofRequestGovernor(
             HofRequestOrigin.CAPTCHA -> error("CAPTCHA 503 responses must be retried before reaching cooldown handling")
             HofRequestOrigin.AUTOMATION -> HofAutomationDeferredException(
                 retryAt = retryAt,
-                consecutiveFailures = state.consecutiveServiceUnavailable,
+                consecutiveFailures = consecutiveFailures,
                 requestAttempted = requestAttempted,
             )
             HofRequestOrigin.INTERACTIVE -> ApiException(
