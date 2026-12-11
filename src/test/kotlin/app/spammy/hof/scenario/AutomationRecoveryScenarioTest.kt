@@ -12,20 +12,12 @@ import app.spammy.hof.automation.entity.TypedAutomationRuntimeStateEntity
 import app.spammy.hof.automation.history.AutomationDecisionJournal
 import app.spammy.hof.automation.history.AutomationHistoryEventKind
 import app.spammy.hof.automation.history.AutomationHistoryQuery
-import app.spammy.hof.automation.kafka.AutomationWakeupConsumer
-import app.spammy.hof.automation.kafka.KafkaAutomationWakeupAdapter
-import app.spammy.hof.automation.lease.AccountAutomationLeaseService
-import app.spammy.hof.automation.outbox.AutomationConsumedEventService
-import app.spammy.hof.automation.outbox.AutomationOutboxEntity
 import app.spammy.hof.automation.outbox.AutomationOutboxPublisher
 import app.spammy.hof.automation.outbox.AutomationOutboxQueryRepository
 import app.spammy.hof.automation.outbox.AutomationOutboxService
-import app.spammy.hof.automation.outbox.AutomationOutboxTransport
 import app.spammy.hof.automation.port.AutomationWakeupPort
 import app.spammy.hof.automation.recovery.AutomationRecoveryDueAccountQuery
 import app.spammy.hof.automation.recovery.AutomationRecoveryScheduler
-import app.spammy.hof.automation.service.UnifiedAutomationRunner
-import app.spammy.hof.common.time.TimeProvider
 import app.spammy.hof.external.client.HofGateway
 import app.spammy.hof.external.model.HofHttpMethod
 import app.spammy.hof.external.model.HofHttpResponse
@@ -40,18 +32,10 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
-import org.springframework.boot.test.context.SpringBootTest
-import org.springframework.boot.test.context.TestConfiguration
-import org.springframework.context.annotation.Bean
-import org.springframework.context.annotation.Primary
-import org.springframework.test.context.ActiveProfiles
 import org.springframework.transaction.PlatformTransactionManager
 import org.springframework.transaction.support.TransactionTemplate
-import tools.jackson.databind.ObjectMapper
 
-@SpringBootTest(properties = ["hof.automation-convergence.mode=ACTIVE"])
-@ActiveProfiles("test")
-class AutomationRecoveryScenarioTest {
+class AutomationRecoveryScenarioTest : ScenarioTestSupport() {
     @Autowired private lateinit var entities: EntityManager
     @Autowired private lateinit var transactions: PlatformTransactionManager
     @Autowired private lateinit var refreshTokens: RefreshTokenService
@@ -60,11 +44,13 @@ class AutomationRecoveryScenarioTest {
     @Autowired private lateinit var publisher: AutomationOutboxPublisher
     @Autowired private lateinit var outbox: AutomationOutboxQueryRepository
     @Autowired private lateinit var journal: AutomationDecisionJournal
-    @Autowired private lateinit var clock: ScenarioClock
-    @Autowired private lateinit var fishing: FishingGateway
 
     @Test
     fun `시작 복구가 중단된 계정을 깨워 낚시를 한 번 마치고 후속 판단을 실행한다`() {
+        clock.fix(Instant.parse("2026-09-04T00:00:00Z"))
+        val fishing = FishingGateway()
+        hofGateway.routeTo(fishing)
+
         val accountId = prepareInterruptedAccount()
         AutomationRecoveryScheduler(dueAccounts, wakeups, clock).recoverOnStartup()
         publisher.publishBatch()
@@ -76,7 +62,7 @@ class AutomationRecoveryScenarioTest {
 
         val pending = outbox.findUnpublished(clock.now().plusSeconds(30), topics = setOf(AutomationOutboxService.WAKEUP_TOPIC))
         val nextWakeAt = pending.filter { it.account.id == accountId }.minOfOrNull { it.availableAt }
-        clock.current = maxOf(clock.now(), assertNotNull(nextWakeAt, "낚시 완료 후 다음 판단이 예약되어야 한다"))
+        clock.fix(maxOf(clock.now(), assertNotNull(nextWakeAt, "낚시 완료 후 다음 판단이 예약되어야 한다")))
         publisher.publishBatch()
         assertTrue(journal.page(accountId, AutomationHistoryQuery()).cycles.any { it.id > firstCycle.id })
         assertEquals(listOf("FStart", "FCatch"), fishing.actions)
@@ -101,11 +87,7 @@ class AutomationRecoveryScenarioTest {
         account.id
     })
 
-    class ScenarioClock(var current: Instant = Instant.parse("2026-09-04T00:00:00Z")) : TimeProvider {
-        override fun now(): Instant = current
-    }
-
-    class FishingGateway : HofGateway {
+    private class FishingGateway : HofGateway {
         val actions = mutableListOf<String>()
 
         override fun execute(accountId: Long, request: HofRequest, cookies: Map<String, String>): HofHttpResponse {
@@ -128,33 +110,5 @@ class AutomationRecoveryScenarioTest {
         }
 
         private fun fixture(name: String) = requireNotNull(javaClass.getResource("/fixtures/town/fishing/$name.html")).readText()
-    }
-
-    @TestConfiguration(proxyBeanMethods = false)
-    class Config {
-        @Bean @Primary fun scenarioClock() = ScenarioClock()
-        @Bean @Primary fun fishingGateway() = FishingGateway()
-        @Bean @Primary
-        fun durableWakeups(outbox: AutomationOutboxService): AutomationWakeupPort = KafkaAutomationWakeupAdapter(outbox)
-
-        @Bean
-        @Primary
-        fun localBroker(
-            mapper: ObjectMapper,
-            consumed: AutomationConsumedEventService,
-            lease: AccountAutomationLeaseService,
-            runner: UnifiedAutomationRunner,
-            clock: TimeProvider,
-        ): AutomationOutboxTransport {
-            val consumer = AutomationWakeupConsumer(mapper, consumed, lease, runner, clock)
-            return object : AutomationOutboxTransport {
-                override val supportedTopics = setOf(AutomationOutboxService.WAKEUP_TOPIC)
-                override fun publish(row: AutomationOutboxEntity) {
-                    var acknowledged = false
-                    consumer.consume(row.payload) { acknowledged = true }
-                    check(acknowledged) { "작업 소비자가 메시지를 확인하지 못했다" }
-                }
-            }
-        }
     }
 }

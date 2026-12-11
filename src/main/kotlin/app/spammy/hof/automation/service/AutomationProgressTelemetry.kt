@@ -195,6 +195,10 @@ class AutomationProgressTelemetry(
         }.increment()
     }
 
+    internal fun reset() {
+        states.clear()
+    }
+
     internal fun snapshot(accountId: Long): AutomationProgressSnapshot {
         val now = timeProvider.now()
         val state = states[accountId] ?: return AutomationProgressSnapshot(now)

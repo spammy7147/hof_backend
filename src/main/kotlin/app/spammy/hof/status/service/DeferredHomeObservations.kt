@@ -51,6 +51,13 @@ class DeferredHomeObservations(
 
     fun isRosterPending(accountId: Long): Boolean = pending[accountId]?.roster != null
 
+    /** 테스트 격리 시 대기 관측을 비우고 진행 중인 백그라운드 반영이 끝날 때까지 대기한다. */
+    internal fun clearPending() {
+        pending.clear()
+        executor.submit {}.get(5, TimeUnit.SECONDS)
+        pending.clear()
+    }
+
     private fun reconcilePending() {
         pending.forEach(::reconcile)
     }

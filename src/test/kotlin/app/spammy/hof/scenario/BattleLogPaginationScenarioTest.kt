@@ -6,27 +6,17 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
-import org.springframework.boot.test.context.SpringBootTest
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
 import org.springframework.http.HttpHeaders
 import org.springframework.jdbc.core.JdbcTemplate
-import org.springframework.test.context.ActiveProfiles
-import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import tools.jackson.databind.JsonNode
-import tools.jackson.databind.ObjectMapper
 
-@SpringBootTest
-@ActiveProfiles("test")
-@AutoConfigureMockMvc
 class BattleLogPaginationScenarioTest(
-    @Autowired private val mvc: MockMvc,
-    @Autowired private val mapper: ObjectMapper,
     @Autowired private val jdbc: JdbcTemplate,
     @Autowired private val tokens: JwtTokenService,
-) {
+) : ScenarioTestSupport() {
     @Test
     fun `전투 로그를 읽는 사이 새 기록이 생겨도 같은 결과의 이전 로그를 끝까지 읽는다`() {
         val account = account("battle-log-reader")
