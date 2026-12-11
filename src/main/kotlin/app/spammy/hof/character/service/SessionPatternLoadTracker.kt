@@ -59,6 +59,10 @@ class SessionPatternLoadTracker(
         }
     }
 
+    internal fun reset() {
+        states.clear()
+    }
+
     class SessionState internal constructor(
         private val loadedSlots: MutableMap<String, Int>,
         private val detailParser: CharacterDetailParser,

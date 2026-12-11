@@ -74,6 +74,10 @@ class AccountHofMutationFence {
         }
     }
 
+    internal fun reset() {
+        states.clear()
+    }
+
     private fun <T> withTimedLock(accountId: Long, state: AccountFenceState, action: () -> T): T {
         timeHofStage(log, accountId, "fence.wait") { state.lock.lock() }
         return try { timeHofStage(log, accountId, "fence.held", action) } finally { state.lock.unlock() }

@@ -50,6 +50,11 @@ class AuthRateLimiter(
         )
     }
 
+    internal fun reset() = synchronized(lock) {
+        windows.clear()
+        lastCleanupAt = Instant.EPOCH
+    }
+
     private fun consume(keys: List<LimitKey>) = synchronized(lock) {
         val now = timeProvider.now()
         cleanupExpiredWindows(now)

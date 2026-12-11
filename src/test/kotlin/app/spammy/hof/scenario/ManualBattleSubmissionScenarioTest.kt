@@ -19,33 +19,29 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.test.assertEquals
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
-import org.springframework.boot.test.context.SpringBootTest
-import org.springframework.boot.test.context.TestConfiguration
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
-import org.springframework.context.annotation.Bean
-import org.springframework.context.annotation.Primary
 import org.springframework.http.HttpHeaders
 import org.springframework.http.MediaType
-import org.springframework.test.context.ActiveProfiles
-import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.ResultActions
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import org.springframework.transaction.support.TransactionTemplate
 
-@SpringBootTest
-@ActiveProfiles("test")
-@AutoConfigureMockMvc
 class ManualBattleSubmissionScenarioTest(
-    @Autowired private val mvc: MockMvc,
     @Autowired private val entities: EntityManager,
     @Autowired private val transaction: TransactionTemplate,
     @Autowired private val tokens: JwtTokenService,
-    @Autowired private val gateway: BattleGateway,
-) {
+) : ScenarioTestSupport() {
+    private lateinit var gateway: BattleGateway
+
+    @BeforeEach
+    fun setupBattleGateway() {
+        gateway = BattleGateway()
+        hofGateway.routeTo(gateway)
+    }
     @Test
     fun `패턴 불러오기 요청이 실패하면 전투 미제출을 알리고 원본 전투 요청을 보내지 않는다`() {
         val mapCode = "manual-preload"
@@ -164,10 +160,5 @@ class ManualBattleSubmissionScenarioTest(
             steps += "battle"
             return HofHttpResponse(200, request.url, """<div id="menu2"></div>전투 결과""", emptyMap())
         }
-    }
-
-    @TestConfiguration(proxyBeanMethods = false)
-    class Config {
-        @Bean @Primary fun battleGateway() = BattleGateway()
     }
 }
