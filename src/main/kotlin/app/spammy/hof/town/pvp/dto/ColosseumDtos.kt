@@ -31,13 +31,22 @@ data class SaveColosseumTeamRequest(@field:Size(min = 5, max = 5) val fighterCan
 
 data class ColosseumShopCategoryResponse(val id: String, val label: String, val current: Boolean)
 data class ColosseumCurrencyResponse(val label: String, val quantity: Int?)
-data class ColosseumShopRowResponse(val id: String, val label: String, val selectable: Boolean, val detail: String?, val cost: Long?, val owned: Int?)
+data class ColosseumShopRowResponse(
+    val id: String,
+    val label: String,
+    val selectable: Boolean,
+    val detail: String?,
+    val cost: Long?,
+    val owned: Int?,
+    val minQuantity: Int = 1,
+    val maxQuantity: Int? = null,
+)
 data class ColosseumShopResponse(
     val categories: List<ColosseumShopCategoryResponse>, val currentCategoryId: String?, val items: List<ColosseumShopRowResponse>,
     val currencies: List<ColosseumCurrencyResponse>, val result: TownActionResultResponse?,
 ) { companion object { fun from(v: ColosseumShopSnapshot) = ColosseumShopResponse(
     v.categories.map { ColosseumShopCategoryResponse(it.id, it.label, it.current) }, v.currentCategoryId,
-    v.items.map { ColosseumShopRowResponse(it.id, it.label, it.selectable, it.detail, it.cost, it.owned) },
+    v.items.map { ColosseumShopRowResponse(it.id, it.label, it.selectable, it.detail, it.cost, it.owned, it.minQuantity, it.maxQuantity) },
     v.currencies.map { ColosseumCurrencyResponse(it.label, it.quantity) }, v.result?.let(TownActionResultResponse::from),
 ) } }
 data class ColosseumTradeRequest(@field:NotBlank val candidateId: String, val categoryCandidateId: String?, @field:jakarta.validation.constraints.Min(1) val quantity: Int)

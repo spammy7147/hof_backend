@@ -43,9 +43,55 @@ data class FishingResponse(
             blockedByBattle = snapshot.blockedByBattle,
             battleTarget = snapshot.battleTarget?.let { FishingBattleTargetResponse(it.categoryId, it.mapCode, it.name) },
             catches = snapshot.catches.map { FishingCatchItemResponse(it.name, it.quantity, it.remainingUses, it.effect) },
-            result = snapshot.result?.let(TownActionResultResponse::from),
+            result = snapshot.result?.let { resolveFishingResult(snapshot, it) },
             battleObservationComplete = snapshot.battleObservationComplete,
         )
+
+        private fun resolveFishingResult(
+            snapshot: FishingSnapshot,
+            parsed: ParsedTownResult,
+        ): TownActionResultResponse {
+            val base = TownActionResultResponse.from(parsed)
+            if (base.status != "UNKNOWN") return base.copy(refreshRequired = false)
+            val observedMessages = buildList {
+                snapshot.notice?.takeIf(String::isNotBlank)?.let(::add)
+                snapshot.waterStatus?.lines()?.map(String::trim)?.filter(String::isNotBlank)?.let(::addAll)
+            }.distinct()
+            val observedItems = snapshot.catches.map { TownResultItemResponse(it.name, it.quantity, null, it.effect) }
+            return when {
+                snapshot.lastOutcome == FishingOutcome.CAUGHT || observedItems.isNotEmpty() -> TownActionResultResponse(
+                    status = "SUCCESS",
+                    messages = observedMessages.ifEmpty { listOf("물고기를 낚았습니다.") },
+                    items = observedItems,
+                    refreshRequired = false,
+                )
+                snapshot.lastOutcome == FishingOutcome.STARTED -> TownActionResultResponse(
+                    status = "SUCCESS",
+                    messages = observedMessages.ifEmpty { listOf("낚시를 시작했습니다.") },
+                    items = emptyList(),
+                    refreshRequired = false,
+                )
+                snapshot.lastOutcome == FishingOutcome.ESCAPED -> TownActionResultResponse(
+                    status = "INFORMATIONAL",
+                    messages = observedMessages.ifEmpty { listOf("물고기가 도망쳤습니다.") },
+                    items = emptyList(),
+                    refreshRequired = false,
+                )
+                snapshot.blockedByBattle -> TownActionResultResponse(
+                    status = "INFORMATIONAL",
+                    messages = observedMessages.ifEmpty { listOf("낚시터에 몬스터가 나타났습니다.") },
+                    items = emptyList(),
+                    refreshRequired = false,
+                )
+                snapshot.lastOutcome == FishingOutcome.INFORMATIONAL || observedMessages.isNotEmpty() -> TownActionResultResponse(
+                    status = "INFORMATIONAL",
+                    messages = observedMessages.ifEmpty { listOf("낚시 상태를 확인했습니다.") },
+                    items = emptyList(),
+                    refreshRequired = false,
+                )
+                else -> base
+            }
+        }
     }
 }
 

@@ -99,9 +99,27 @@ class CardService(
         }) { html, finalUrl, result, page -> CardSellResponse.from(parser.parseSell(html, finalUrl, page, result)) }
     }
 
-    fun loadSoulEcho(accountId: Long): SoulEchoResponse {
+    fun loadSoulEcho(accountId: Long, categoryCandidateId: String? = null): SoulEchoResponse {
         val pageUrl = resolveSoulEcho(accountId)
-        return executor.loadProjected(accountId, pageUrl) { html, finalUrl, page -> SoulEchoResponse.from(parser.parseSoulEcho(html, finalUrl, page)) }
+        val requestedCategory = categoryCandidateId?.trim()?.takeIf(String::isNotBlank)
+            ?: return executor.loadProjected(accountId, pageUrl) { html, finalUrl, page ->
+                SoulEchoResponse.from(parser.parseSoulEcho(html, finalUrl, page))
+            }
+        return executor.loadSelectedOptionProjected(
+            accountId = accountId,
+            pageUrl = pageUrl,
+            actionId = { html, finalUrl, page -> requireAction(parser.parseSoulEcho(html, finalUrl, page).actionId) },
+            optionCandidateId = requestedCategory,
+            requiredOptionField = "type",
+            requiredFormSubmitField = "Create",
+            excludedActionFields = setOf("Create", "ItemNo", "item_no", "ItemT", "amount"),
+        ) { html, finalUrl, page ->
+            val snapshot = parser.parseSoulEcho(html, finalUrl, page)
+            if (snapshot.currentCategoryId != requestedCategory) {
+                invalid("HOF가 요청한 소울 에코 분류로 전환하지 않았습니다. 목록을 새로고침해 주세요.")
+            }
+            SoulEchoResponse.from(snapshot)
+        }
     }
 
     fun fuseSoulEcho(accountId: Long, request: SoulEchoFuseRequest): SoulEchoResponse {

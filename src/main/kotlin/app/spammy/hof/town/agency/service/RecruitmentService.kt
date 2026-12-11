@@ -8,8 +8,10 @@ import app.spammy.hof.town.agency.parser.RecruitmentPageParser
 import app.spammy.hof.town.common.model.TownActionRequest
 import app.spammy.hof.town.common.model.TownActionSelection
 import app.spammy.hof.town.common.model.TownFeatureId
+import app.spammy.hof.town.common.parser.HofResultParser
 import app.spammy.hof.town.common.service.TownAuthenticatedExecutor
 import app.spammy.hof.town.common.service.TownLocationResolver
+import app.spammy.hof.town.fishing.dto.TownActionResultResponse
 import org.springframework.stereotype.Service
 
 @Service
@@ -17,6 +19,7 @@ class RecruitmentService(
     private val executor: TownAuthenticatedExecutor,
     private val locations: TownLocationResolver,
     private val parser: RecruitmentPageParser,
+    private val resultParser: HofResultParser = HofResultParser(),
 ) {
     fun load(accountId: Long): RecruitmentResponse {
         val url = locations.resolve(TownFeatureId.TALENT_AGENCY).url
@@ -34,11 +37,13 @@ class RecruitmentService(
             invalid("캐릭터 이름은 영문·숫자 1칸, 한글·일본어 등은 2칸으로 계산해 1~16칸으로 입력해 주세요.")
         }
         val url = locations.resolve(TownFeatureId.TALENT_AGENCY).url
+        var beforeCharacters: Int? = null
         return executor.executeResolvedTextProjected(
             accountId = accountId,
             pageUrl = url,
             resolve = { html, finalUrl, page ->
                 val current = parser.parse(html, finalUrl, page)
+                beforeCharacters = current.currentCharacters
                 if (!current.recruitmentAvailable) invalid("현재 HOF에서 모집 양식을 확인하지 못했습니다.")
                 if (current.currentCharacters != null && current.capacity != null && current.currentCharacters >= current.capacity) {
                     invalid("현재 캐릭터 정원이 가득 찼습니다.")
@@ -56,7 +61,18 @@ class RecruitmentService(
                 )
             },
             projector = { html, finalUrl, result, page ->
-                RecruitmentResponse.from(parser.parse(html, finalUrl, page, result))
+                val parsedResult = resultParser.parseWithBareFallback(html, result, RECRUIT_RESULT_SIGNAL, RECRUIT_RESULT_NOISE)
+                val after = parser.parse(html, finalUrl, page, parsedResult)
+                val response = RecruitmentResponse.from(after)
+                if (response.result?.status == "UNKNOWN" &&
+                    beforeCharacters != null && after.currentCharacters != null && after.currentCharacters > beforeCharacters!!
+                ) {
+                    response.copy(
+                        result = TownActionResultResponse("SUCCESS", listOf("새 캐릭터를 모집했습니다."), emptyList(), refreshRequired = false),
+                    )
+                } else {
+                    response
+                }
             },
         )
     }
@@ -80,4 +96,9 @@ class RecruitmentService(
     }
 
     private fun invalid(message: String): Nothing = throw ApiException(ErrorCode.INVALID_REQUEST, message)
+
+    private companion object {
+        val RECRUIT_RESULT_SIGNAL = Regex("모집|고용|합류|영입|동료|등록|성공|실패|부족|가득|불가능|없습니다", RegexOption.IGNORE_CASE)
+        val RECRUIT_RESULT_NOISE = Regex("인재\\s*알선소|현재\\s*캐릭터|최대\\s*캐릭터|선택해|주의사항", RegexOption.IGNORE_CASE)
+    }
 }

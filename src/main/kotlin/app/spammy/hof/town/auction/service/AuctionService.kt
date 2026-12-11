@@ -12,6 +12,7 @@ import app.spammy.hof.town.common.model.TownActionRequest
 import app.spammy.hof.town.common.model.TownActionSelection
 import app.spammy.hof.town.common.model.TownFeatureId
 import app.spammy.hof.town.common.model.ParsedTownPage
+import app.spammy.hof.town.common.parser.HofResultParser
 import app.spammy.hof.town.common.service.TownAuthenticatedExecutor
 import app.spammy.hof.town.common.service.TownLocationResolver
 import app.spammy.hof.town.fishing.dto.TownActionResultResponse
@@ -140,6 +141,7 @@ class AuctionService(
     private val locationResolver: TownLocationResolver,
     private val parser: AuctionPageParser,
     private val observations: AuctionObservationService,
+    private val resultParser: HofResultParser = HofResultParser(),
 ) {
     fun browse(accountId: Long, query: String?): AuctionPage {
         val url = resolveLocation(accountId)
@@ -160,7 +162,8 @@ class AuctionService(
             null,
         ) { html, _, result, page ->
             observeBestEffort(html, page)
-            parser.parse(html, page).copy(result = anonymousResult(result))
+            val parsedResult = resultParser.parseWithBareFallback(html, result, AUCTION_RESULT_SIGNAL, AUCTION_RESULT_NOISE)
+            parser.parse(html, page).copy(result = anonymousResult(parsedResult))
         }
     }
 
@@ -169,7 +172,16 @@ class AuctionService(
         return executor.executeProjected(accountId, url, resolveAction = { _, _, page ->
             parser.requireExactForm(page, actionId, "ExhibitItemForm")
             TownActionRequest(actionId)
-        }) { html, _, result, page -> parser.parseExhibit(html, page).copy(entryActionId = actionId, result = anonymousResult(result)) }
+        }) { html, _, result, page ->
+            val exhibit = parser.parseExhibit(html, page)
+            val mapped = anonymousResult(result)
+            val resolvedResult = when {
+                mapped.status != "UNKNOWN" -> mapped
+                exhibit.actionId != null || exhibit.items.isNotEmpty() || exhibit.durations.isNotEmpty() -> null
+                else -> mapped
+            }
+            exhibit.copy(entryActionId = actionId, result = resolvedResult)
+        }
     }
 
     fun exhibit(accountId: Long, command: AuctionExhibitCommand): AuctionExhibitPage {
@@ -193,7 +205,10 @@ class AuctionService(
             ),
             requiredScalarFields = EXHIBIT_SCALARS,
             requiredFinalSubmitField = "PutAuction",
-        ) { html, _, result, page -> parser.parseExhibit(html, page).copy(entryActionId = command.entryActionId, result = anonymousResult(result)) }
+        ) { html, _, result, page ->
+            val parsedResult = resultParser.parseWithBareFallback(html, result, AUCTION_RESULT_SIGNAL, AUCTION_RESULT_NOISE)
+            parser.parseExhibit(html, page).copy(entryActionId = command.entryActionId, result = anonymousResult(parsedResult))
+        }
     }
 
     fun claim(accountId: Long, actionId: String, submitName: String): AuctionPage {
@@ -203,7 +218,8 @@ class AuctionService(
             TownActionRequest(actionId)
         }) { html, _, result, page ->
             observeBestEffort(html, page)
-            parser.parse(html, page).copy(result = anonymousResult(result))
+            val parsedResult = resultParser.parseWithBareFallback(html, result, AUCTION_RESULT_SIGNAL, AUCTION_RESULT_NOISE)
+            parser.parse(html, page).copy(result = anonymousResult(parsedResult))
         }
     }
 
@@ -237,6 +253,8 @@ class AuctionService(
         const val TOWN_ENTRY_URL = "https://hof.zerosic.com/index.php?menu=town"
         val BID_SCALARS = setOf("ArticleNo", "BidPrice")
         val EXHIBIT_SCALARS = setOf("Amount", "ExhibitTime", "StartPrice", "Comment")
+        val AUCTION_RESULT_SIGNAL = Regex("입찰|출품|낙찰|수령|획득|받았|성공|실패|완료|부족|불가능|없습니다", RegexOption.IGNORE_CASE)
+        val AUCTION_RESULT_NOISE = Regex("옥션\\s*목록|출품\\s*양식|주의사항|선택해", RegexOption.IGNORE_CASE)
     }
 }
 

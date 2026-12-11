@@ -3,8 +3,10 @@ package app.spammy.hof.town.pvp.service
 import app.spammy.hof.common.error.ApiException
 import app.spammy.hof.common.error.ErrorCode
 import app.spammy.hof.town.common.model.*
+import app.spammy.hof.town.common.parser.HofResultParser
 import app.spammy.hof.town.common.service.TownAuthenticatedExecutor
 import app.spammy.hof.town.common.service.TownLocationResolver
+import app.spammy.hof.town.fishing.dto.TownActionResultResponse
 import app.spammy.hof.town.pvp.dto.*
 import app.spammy.hof.town.pvp.parser.ColosseumParser
 import org.springframework.stereotype.Service
@@ -25,6 +27,7 @@ class ColosseumService(
     private val executor: TownAuthenticatedExecutor,
     private val locations: TownLocationResolver,
     private val parser: ColosseumParser,
+    private val resultParser: HofResultParser = HofResultParser(),
 ) {
     fun loadBattle(accountId: Long): ColosseumBattleResponse = executor.loadProjected(accountId, battleUrl()) { html, finalUrl, page ->
         ColosseumBattleResponse.from(parser.parseBattle(html, finalUrl, page))
@@ -53,7 +56,15 @@ class ColosseumService(
                 TownActionRequest(snapshot.challengeActionId ?: invalid("현재 콜로세움에 도전할 수 없습니다."))
             },
             expectedForm = { it.submitFields.singleOrNull()?.name == "ChallengeRank" },
-        ) { html, url, result, page -> ColosseumBattleResponse.from(parser.parseBattle(html, url, page, result)) }
+        ) { html, url, result, page ->
+            val parsed = parser.parseBattle(html, url, page, result)
+            val response = ColosseumBattleResponse.from(parsed)
+            if (parsed.battleResult != null && (response.result == null || response.result.status == "UNKNOWN")) {
+                response.copy(result = challengeSuccessResult(parsed.battleResult.summary, parsed.battleResult.reward))
+            } else {
+                response
+            }
+        }
 
     fun saveTeam(accountId: Long, request: SaveColosseumTeamRequest): ColosseumBattleResponse {
         val saved = executor.executeProjectedWithSingleFallbackGet(
@@ -72,7 +83,19 @@ class ColosseumService(
             acceptsActionResponse = { it.fighters.isNotEmpty() },
         ) { html, finalUrl, result, page, _ -> parser.parseBattle(html, finalUrl, page, result) }
         if (saved.selectedTeam.toSet() != request.fighterCandidateIds.toSet()) invalid("HOF가 요청한 팀을 저장하지 않았습니다.")
-        return ColosseumBattleResponse.from(saved)
+        val response = ColosseumBattleResponse.from(saved)
+        return if (response.result == null || response.result.status == "UNKNOWN") {
+            response.copy(
+                result = TownActionResultResponse(
+                    status = "SUCCESS",
+                    messages = listOf("콜로세움 팀을 저장했습니다."),
+                    items = emptyList(),
+                    refreshRequired = false,
+                ),
+            )
+        } else {
+            response
+        }
     }
 
     /** 저장된 팀은 HOF 서버 상태를 그대로 사용하며 앱에서 팀 payload를 다시 만들지 않는다. */
@@ -88,8 +111,13 @@ class ColosseumService(
         },
     ) { html, finalUrl, result, page ->
         val parsed = parser.parseBattle(html, finalUrl, page, result)
-        if (parsed.battleResult == null) invalid("콜로세움 전투 결과를 확인하지 못했습니다.")
-        ColosseumBattleResponse.from(parsed)
+        val battleResult = parsed.battleResult ?: invalid("콜로세움 전투 결과를 확인하지 못했습니다.")
+        val response = ColosseumBattleResponse.from(parsed)
+        if (response.result == null || response.result.status == "UNKNOWN") {
+            response.copy(result = challengeSuccessResult(battleResult.summary, battleResult.reward))
+        } else {
+            response
+        }
     }
 
     fun loadShop(accountId: Long): ColosseumShopResponse = executor.loadProjected(accountId, shopUrl()) { html, finalUrl, page ->
@@ -135,9 +163,25 @@ class ColosseumService(
                 "amount" to request.quantity.toString(),
             )
         },
-    ) { html, finalUrl, result, page -> ColosseumShopResponse.from(parser.parseShop(html, finalUrl, page, result)) }
+    ) { html, finalUrl, result, page ->
+        val parsedResult = resultParser.parseWithBareFallback(html, result, TRADE_RESULT_SIGNAL, TRADE_RESULT_NOISE)
+        ColosseumShopResponse.from(parser.parseShop(html, finalUrl, page, parsedResult))
+    }
+
+    private fun challengeSuccessResult(summary: String, reward: String?) = TownActionResultResponse(
+        status = "SUCCESS",
+        messages = listOfNotNull(summary.takeIf(String::isNotBlank), reward?.takeIf(String::isNotBlank))
+            .ifEmpty { listOf("콜로세움 전투가 완료되었습니다.") },
+        items = emptyList(),
+        refreshRequired = false,
+    )
 
     private fun battleUrl() = locations.resolve(TownFeatureId.COLOSSEUM_BATTLE).url
     private fun shopUrl() = locations.resolve(TownFeatureId.COLOSSEUM_EXCHANGE).url
     private fun invalid(message: String): Nothing = throw ApiException(ErrorCode.INVALID_REQUEST, message)
+
+    private companion object {
+        val TRADE_RESULT_SIGNAL = Regex("교환|제작|획득|얻었|지불|성공|실패|완료|부족|불가능|없습니다", RegexOption.IGNORE_CASE)
+        val TRADE_RESULT_NOISE = Regex("콜로세움\\s*교환소|분류|목록|선택해|주의사항", RegexOption.IGNORE_CASE)
+    }
 }

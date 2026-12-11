@@ -11,6 +11,7 @@ import app.spammy.hof.town.common.model.ParsedTownResult
 import app.spammy.hof.town.common.model.TownActionRequest
 import app.spammy.hof.town.common.model.TownActionSelection
 import app.spammy.hof.town.common.model.TownFeatureId
+import app.spammy.hof.town.common.parser.HofResultParser
 import app.spammy.hof.town.common.service.TownAuthenticatedExecutor
 import app.spammy.hof.town.common.service.TownLocationResolver
 import app.spammy.hof.town.common.service.TownObservedPageContinuation
@@ -18,6 +19,7 @@ import app.spammy.hof.town.common.service.TownSubmissionBoundary
 import app.spammy.hof.town.fishing.dto.FishingExchangeRequest
 import app.spammy.hof.town.fishing.dto.FishingExchangeResponse
 import app.spammy.hof.town.fishing.dto.FishingResponse
+import app.spammy.hof.town.fishing.dto.TownActionResultResponse
 import app.spammy.hof.town.fishing.model.FishingAction
 import app.spammy.hof.town.fishing.model.FishingBattleTarget
 import app.spammy.hof.town.fishing.model.FishingPrimaryAction
@@ -33,6 +35,7 @@ class FishingService(
     private val locationResolver: TownLocationResolver,
     private val parser: FishingPageParser,
     private val battleMaps: BattleMapService,
+    private val resultParser: HofResultParser = HofResultParser(),
 ) {
     fun load(
         accountId: Long,
@@ -74,7 +77,24 @@ class FishingService(
                 resolveFishingAction(html, finalUrl, page, action)
             },
         ) { html, finalUrl, result, page ->
-            FishingResponse.from(withObservedBattleTarget(accountId, parser.parse(html, finalUrl, page, result), origin))
+            val response = FishingResponse.from(
+                withObservedBattleTarget(accountId, parser.parse(html, finalUrl, page, result), origin),
+            )
+            if (action in setOf(FishingAction.STATUS, FishingAction.FILTER) &&
+                response.result?.status == "UNKNOWN" &&
+                (response.remainingCasts != null || response.availableActions.isNotEmpty())
+            ) {
+                response.copy(
+                    result = TownActionResultResponse(
+                        status = "INFORMATIONAL",
+                        messages = listOf("낚시 상태를 갱신했습니다."),
+                        items = emptyList(),
+                        refreshRequired = false,
+                    ),
+                )
+            } else {
+                response
+            }
         }
     }
 
@@ -177,8 +197,9 @@ class FishingService(
             materialize = { html, finalUrl -> materializeExchange(html, finalUrl, request.categoryCandidateId) },
             resolve = { html, finalUrl, page -> resolveExchangeAction(html, finalUrl, page, request) },
         ) { html, finalUrl, result, page ->
+            val parsedResult = resultParser.parseWithBareFallback(html, result, EXCHANGE_RESULT_SIGNAL, EXCHANGE_RESULT_NOISE)
             FishingExchangeResponse.from(
-                parseExchange(html, finalUrl, page, result, request.categoryCandidateId),
+                parseExchange(html, finalUrl, page, parsedResult, request.categoryCandidateId),
             )
         }
     }
@@ -321,6 +342,8 @@ class FishingService(
 
     private companion object {
         const val BATTLE_CATEGORY_ID = "battle_map"
+        val EXCHANGE_RESULT_SIGNAL = Regex("교환|제작|획득|얻었|지불|성공|실패|완료|부족|불가능|없습니다", RegexOption.IGNORE_CASE)
+        val EXCHANGE_RESULT_NOISE = Regex("교환소|분류|목록|선택해|주의사항", RegexOption.IGNORE_CASE)
     }
 }
 

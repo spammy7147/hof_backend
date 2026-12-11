@@ -3,11 +3,13 @@ package app.spammy.hof.town.crafting.service
 import app.spammy.hof.common.error.ApiException
 import app.spammy.hof.common.error.ErrorCode
 import app.spammy.hof.town.common.model.*
+import app.spammy.hof.town.common.parser.HofResultParser
 import app.spammy.hof.town.common.service.TownAuthenticatedExecutor
 import app.spammy.hof.town.common.service.TownLocationResolver
 import app.spammy.hof.town.crafting.dto.*
 import app.spammy.hof.town.crafting.model.*
 import app.spammy.hof.town.crafting.parser.CraftingPageParser
+import app.spammy.hof.town.fishing.dto.TownActionResultResponse
 import org.springframework.stereotype.Service
 
 @Service
@@ -15,6 +17,7 @@ class CraftingService(
     private val executor: TownAuthenticatedExecutor,
     private val locations: TownLocationResolver,
     private val parser: CraftingPageParser,
+    private val resultParser: HofResultParser = HofResultParser(),
 ) {
     fun load(accountId: Long, mode: CraftingMode): CraftingResponse = executor.loadProjected(accountId, url(mode)) { html, finalUrl, page ->
         CraftingResponse.from(parser.parse(mode, html, finalUrl, page))
@@ -59,10 +62,20 @@ class CraftingService(
             val actionId = snapshot.completionActionId ?: invalid("현재 수령할 수 있는 작업장 제작 결과가 없습니다.")
             TownActionRequest(actionId)
         },
-    ) { html, finalUrl, result, page -> CraftingResponse.from(parser.parse(CraftingMode.WORKBASE, html, finalUrl, page, result)) }
+    ) { html, finalUrl, result, page ->
+        val parsedResult = resultParser.parseWithBareFallback(html, result, CRAFTING_RESULT_SIGNAL, CRAFTING_RESULT_NOISE)
+        val after = parser.parse(CraftingMode.WORKBASE, html, finalUrl, page, parsedResult)
+        val response = CraftingResponse.from(after)
+        if (response.result?.status == "UNKNOWN" && after.activeJob == null && after.completionActionId == null) {
+            response.copy(result = TownActionResultResponse("SUCCESS", listOf("작업장 제작 결과를 수령했습니다."), emptyList(), refreshRequired = false))
+        } else {
+            response
+        }
+    }
 
     fun craftClaris(accountId: Long, request: ClarisCraftRequest): CraftingResponse {
         val mode = CraftingMode.CLARIS
+        var beforeHistory: List<String> = emptyList()
         return executor.executeMaterializedResolvedProjectedWithScalars(
             accountId = accountId,
             pageUrl = url(mode),
@@ -72,6 +85,7 @@ class CraftingService(
             materialize = { html, finalUrl -> parser.materializeClarisHtml(html, finalUrl, request.categoryCandidateId) },
             resolve = { html, finalUrl, page ->
                 val snapshot = parser.parse(mode, html, finalUrl, page, categoryCandidateId = request.categoryCandidateId)
+                beforeHistory = snapshot.history
                 validateCategory(snapshot, request.categoryCandidateId)
                 val row = validateRow(snapshot, request.candidateId)
                 validateQuantity(request.quantity, snapshot)
@@ -84,14 +98,16 @@ class CraftingService(
                 )
             },
         ) { html, finalUrl, result, page ->
-            CraftingResponse.from(parser.parse(mode, html, finalUrl, page, result, categoryCandidateId = request.categoryCandidateId))
+            projectCraftingResult(mode, html, finalUrl, result, page, beforeHistory, categoryCandidateId = request.categoryCandidateId)
         }
     }
 
     fun refine(accountId: Long, mode: CraftingMode, request: RefineRequest): CraftingResponse {
         require(mode == CraftingMode.REFINE || mode == CraftingMode.VETERAN)
+        var beforeHistory: List<String> = emptyList()
         val resolve: (String, String, ParsedTownPage) -> TownActionRequest = { html, finalUrl, page ->
             val snapshot = parser.parse(mode, html, finalUrl, page, categoryCandidateId = request.categoryCandidateId)
+            beforeHistory = snapshot.history
             validateCategory(snapshot, request.categoryCandidateId)
             validateRow(snapshot, request.candidateId)
             val countId = snapshot.refineCountCandidateIds[request.refineCount]
@@ -110,7 +126,7 @@ class CraftingService(
             TownActionRequest(snapshot.actionId ?: invalid("현재 HOF 제련 양식을 찾지 못했습니다."), selections)
         }
         val project: (String, String, ParsedTownResult, ParsedTownPage) -> CraftingResponse = { html, finalUrl, result, page ->
-            CraftingResponse.from(parser.parse(mode, html, finalUrl, page, result, categoryCandidateId = request.categoryCandidateId))
+            projectCraftingResult(mode, html, finalUrl, result, page, beforeHistory, categoryCandidateId = request.categoryCandidateId)
         }
         if (request.categoryCandidateId.startsWith("list_type:")) {
             return executor.executeMaterializedResolvedProjectedWithScalars(
@@ -131,12 +147,14 @@ class CraftingService(
 
     fun create(accountId: Long, request: CreateCraftRequest): CraftingResponse {
         val mode = CraftingMode.CREATE
+        var beforeHistory: List<String> = emptyList()
         return executeCrafting(
             accountId = accountId,
             mode = mode,
             categoryCandidateId = request.categoryCandidateId,
             resolve = { html, finalUrl, page ->
                 val snapshot = parser.parse(mode, html, finalUrl, page, categoryCandidateId = request.categoryCandidateId)
+                beforeHistory = snapshot.history
                 validateCategory(snapshot, request.categoryCandidateId)
                 val recipe = validateRow(snapshot, request.recipeCandidateId)
                 validateQuantity(request.quantity, snapshot)
@@ -152,11 +170,16 @@ class CraftingService(
                     mapOf("ItemT" to (recipe.itemT ?: invalid("현재 품목의 HOF ItemT 계약을 안전하게 확인하지 못했습니다.")), "amount" to request.quantity.toString())
             },
         ) { html, finalUrl, result, page ->
-            CraftingResponse.from(parser.parse(
-                mode, html, finalUrl, page, result,
-                categoryCandidateId = request.categoryCandidateId,
+            projectCraftingResult(
+                mode = mode,
+                html = html,
+                finalUrl = finalUrl,
+                result = result,
+                page = page,
+                beforeHistory = beforeHistory,
                 warningCode = if (request.additionalMaterialCandidateId == null) NO_ADDITIONAL_MATERIAL else null,
-            ))
+                categoryCandidateId = request.categoryCandidateId,
+            )
         }
     }
 
@@ -168,12 +191,14 @@ class CraftingService(
         categoryCandidateId: String,
         quantity: Int,
     ): CraftingResponse {
+        var beforeHistory: List<String> = emptyList()
         return executeCrafting(
             accountId = accountId,
             mode = mode,
             categoryCandidateId = categoryCandidateId,
             resolve = { html, finalUrl, page ->
                 val snapshot = parser.parse(mode, html, finalUrl, page, categoryCandidateId = categoryCandidateId)
+                beforeHistory = snapshot.history
                 validateCategory(snapshot, categoryCandidateId)
                 val row = validateRow(snapshot, candidateId)
                 validateQuantity(quantity, snapshot)
@@ -186,7 +211,37 @@ class CraftingService(
                     "amount" to quantity.toString(),
                 )
             },
-        ) { html, finalUrl, result, page -> CraftingResponse.from(parser.parse(mode, html, finalUrl, page, result, categoryCandidateId = categoryCandidateId)) }
+        ) { html, finalUrl, result, page ->
+            projectCraftingResult(mode, html, finalUrl, result, page, beforeHistory, categoryCandidateId = categoryCandidateId)
+        }
+    }
+
+    private fun projectCraftingResult(
+        mode: CraftingMode,
+        html: String,
+        finalUrl: String,
+        result: ParsedTownResult,
+        page: ParsedTownPage,
+        beforeHistory: List<String>,
+        warningCode: String? = null,
+        categoryCandidateId: String? = null,
+    ): CraftingResponse {
+        val parsedResult = resultParser.parseWithBareFallback(html, result, CRAFTING_RESULT_SIGNAL, CRAFTING_RESULT_NOISE)
+        val after = parser.parse(mode, html, finalUrl, page, parsedResult, warningCode = warningCode, categoryCandidateId = categoryCandidateId)
+        val response = CraftingResponse.from(after)
+        if (response.result?.status != "UNKNOWN") return response
+        val addedHistory = after.history.drop(beforeHistory.size).ifEmpty {
+            after.history.filterNot { it in beforeHistory }
+        }
+        return when {
+            addedHistory.isNotEmpty() -> response.copy(
+                result = TownActionResultResponse.from(ParsedTownResult(addedHistory, emptyList())).copy(refreshRequired = false),
+            )
+            mode == CraftingMode.WORKBASE && after.activeJob != null -> response.copy(
+                result = TownActionResultResponse("SUCCESS", listOf(after.activeJob.label), emptyList(), refreshRequired = false),
+            )
+            else -> response
+        }
     }
 
     private fun executeCrafting(
@@ -259,4 +314,9 @@ class CraftingService(
     }
 
     private fun invalid(message: String): Nothing = throw ApiException(ErrorCode.INVALID_REQUEST, message)
+
+    private companion object {
+        val CRAFTING_RESULT_SIGNAL = Regex("제작|제련|완성|획득|수령|시작|성공|실패|완료|부족|불가능|없습니다|소멸|파괴|강화|지불", RegexOption.IGNORE_CASE)
+        val CRAFTING_RESULT_NOISE = Regex("제작공방|제련공방|장로대장간|재봉실|작업장|목록|선택해|주의사항", RegexOption.IGNORE_CASE)
+    }
 }

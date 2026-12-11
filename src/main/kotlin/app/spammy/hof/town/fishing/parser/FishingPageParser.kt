@@ -51,14 +51,17 @@ class FishingPageParser(
             .mapNotNull { parseBattleTarget(it, finalUrl) }
             .firstOrNull()
         val fishingResultLines = parseFishingResultLines(contentRoot)
+        val notice = DATE_NOTICE.find(text)?.value
+        val waterStatus = fishingResultLines.takeIf(List<String>::isNotEmpty)?.joinToString("\n") ?: parseWaterStatus(text)
         val resultText = ((result?.messages.orEmpty() + result?.items.orEmpty().map { item -> item.label }) + fishingResultLines)
             .joinToString(" ")
         val outcome = if (result != null) when {
             ESCAPED.containsMatchIn(resultText) -> FishingOutcome.ESCAPED
             CAUGHT.containsMatchIn(resultText) -> FishingOutcome.CAUGHT
             STARTED.containsMatchIn(text) -> FishingOutcome.STARTED
-            result.messages.isNotEmpty() || result.items.isNotEmpty() -> FishingOutcome.INFORMATIONAL
-            else -> FishingOutcome.INFORMATIONAL
+            result.messages.isNotEmpty() || result.items.isNotEmpty() ||
+                fishingResultLines.isNotEmpty() || waterStatus != null || notice != null -> FishingOutcome.INFORMATIONAL
+            else -> null
         } else if (STARTED.containsMatchIn(text)) FishingOutcome.STARTED else null
         // HOF는 실제 낚시 전투 차단 문구를 빨간 계열 글씨로 표시하지만 색상 값은
         // 고정되어 있지 않다. 따라서 낚시터 몬스터를 직접 지칭하는 강한 문구는 본문
@@ -70,9 +73,9 @@ class FishingPageParser(
         val available = if (blocked) emptyList() else actions
         val catches = if (result != null) parseCaughtItems(document, fishingResultLines) else emptyList()
         return FishingSnapshot(
-            notice = DATE_NOTICE.find(text)?.value,
+            notice = notice,
             remainingCasts = REMAINING.find(text)?.groupValues?.get(1)?.toIntOrNull(),
-            waterStatus = fishingResultLines.takeIf(List<String>::isNotEmpty)?.joinToString("\n") ?: parseWaterStatus(text),
+            waterStatus = waterStatus,
             baitCount = BAIT.find(text)?.groupValues?.get(1)?.toIntOrNull(),
             shiningBaitCount = SHINING_BAIT.find(text)?.groupValues?.get(1)?.toIntOrNull(),
             escapeSeconds = ESCAPE_SECONDS.find(text)?.groupValues?.get(1)?.toIntOrNull(),

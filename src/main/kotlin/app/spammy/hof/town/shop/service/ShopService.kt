@@ -2,11 +2,13 @@ package app.spammy.hof.town.shop.service
 
 import app.spammy.hof.common.error.ApiException
 import app.spammy.hof.common.error.ErrorCode
+import app.spammy.hof.external.parser.HofMainStatusParser
 import app.spammy.hof.town.common.model.TownActionRequest
 import app.spammy.hof.town.common.model.TownActionSelection
 import app.spammy.hof.town.common.model.TownFeatureId
 import app.spammy.hof.town.common.model.ParsedTownPage
 import app.spammy.hof.town.common.model.TownSelectionType
+import app.spammy.hof.town.common.parser.HofResultParser
 import app.spammy.hof.town.common.service.TownAuthenticatedExecutor
 import app.spammy.hof.town.common.service.TownLocationResolver
 import app.spammy.hof.town.fishing.dto.TownActionResultResponse
@@ -26,6 +28,8 @@ class ShopService(
     private val executor: TownAuthenticatedExecutor,
     private val locationResolver: TownLocationResolver,
     private val parser: ShopPageParser,
+    private val resultParser: HofResultParser = HofResultParser(),
+    private val statusParser: HofMainStatusParser = HofMainStatusParser(),
 ) {
     /** 모든 상점은 입장할 때마다 로그인 사용자의 최신 HOF 목록을 읽는다. */
     fun loadShop(accountId: Long, shopId: ShopId): ShopResponse = loadLiveCatalog(accountId, shopId)
@@ -33,17 +37,31 @@ class ShopService(
     fun purchase(accountId: Long, shopId: ShopId, request: PurchaseRequest): ShopResponse {
         ensureUnique(request.items.map { it.itemId })
         val url = locationResolver.resolve(feature(shopId)).url
+        var beforeFunds: Long? = null
         val result = executor.executeProjected(
             accountId = accountId,
             pageUrl = url,
-            resolveAction = { _, _, page ->
+            resolveAction = { html, _, page ->
+                beforeFunds = statusParser.parse(html).funds
                 val form = parser.purchaseForm(page)
                     ?.takeIf { current -> request.items.all { line -> current.candidates.any { it.id == line.itemId } } }
                     ?: invalid("상점 구매 양식이 변경되었습니다. 목록을 새로 확인해 주세요.")
                 TownActionRequest(form.actionId, request.items.map { TownActionSelection(it.itemId, it.quantity) })
             },
-        ) { _, _, actionResult, page ->
-            liveCatalog(shopId, page).copy(result = TownActionResultResponse.from(actionResult))
+        ) { html, _, actionResult, page ->
+            val parsedResult = resultParser.parseWithBareFallback(html, actionResult, SHOP_RESULT_SIGNAL, SHOP_RESULT_NOISE)
+            val mapped = TownActionResultResponse.from(parsedResult)
+            val resolvedResult = if (mapped.status == "UNKNOWN") {
+                val afterFunds = statusParser.parse(html).funds
+                if (beforeFunds != null && afterFunds != null && afterFunds < beforeFunds!!) {
+                    TownActionResultResponse("SUCCESS", listOf("선택한 품목을 구입했습니다."), emptyList(), refreshRequired = false)
+                } else {
+                    mapped
+                }
+            } else {
+                mapped
+            }
+            liveCatalog(shopId, page).copy(result = resolvedResult)
         }
         return result
     }
@@ -55,15 +73,40 @@ class ShopService(
     fun sell(accountId: Long, request: SellRequest): SellResponse {
         ensureUnique(request.items.map { it.candidateId })
         val url = resolveLocation(accountId, TownFeatureId.SELL)
+        var beforeFunds: Long? = null
+        var beforeQuantities: Map<String, Int?> = emptyMap()
         return executor.executeProjected(
             accountId = accountId,
             pageUrl = url,
-            resolveAction = { _, _, page ->
+            resolveAction = { html, _, page ->
+                beforeFunds = statusParser.parse(html).funds
                 val ids = request.items.map { it.candidateId }.toSet()
+                beforeQuantities = parser.parseSell(page).items.filter { it.id in ids }.associate { it.id to it.quantity }
                 val form = parser.sellForm(page, ids) ?: invalid("현재 판매할 수 없는 품목이 포함되어 있습니다.")
                 TownActionRequest(form.actionId, request.items.map { TownActionSelection(it.candidateId, it.quantity) })
             },
-        ) { _, _, result, page -> parser.parseSell(page).copy(result = TownActionResultResponse.from(result)) }
+        ) { html, _, result, page ->
+            val after = parser.parseSell(page)
+            val parsedResult = resultParser.parseWithBareFallback(html, result, SHOP_RESULT_SIGNAL, SHOP_RESULT_NOISE)
+            val mapped = TownActionResultResponse.from(parsedResult)
+            val resolvedResult = if (mapped.status == "UNKNOWN") {
+                val afterById = after.items.associateBy { it.id }
+                val inventoryReduced = beforeQuantities.any { (id, prevQty) ->
+                    val curr = afterById[id]
+                    curr == null || (prevQty != null && curr.quantity != null && curr.quantity < prevQty)
+                }
+                val afterFunds = statusParser.parse(html).funds
+                val fundsIncreased = beforeFunds != null && afterFunds != null && afterFunds > beforeFunds!!
+                if (inventoryReduced || fundsIncreased) {
+                    TownActionResultResponse("SUCCESS", listOf("선택한 품목을 판매했습니다."), emptyList(), refreshRequired = false)
+                } else {
+                    mapped
+                }
+            } else {
+                mapped
+            }
+            after.copy(result = resolvedResult)
+        }
     }
 
     fun loadCombine(accountId: Long): CombineResponse = executor.loadProjected(
@@ -73,11 +116,13 @@ class ShopService(
     fun combine(accountId: Long, request: CombineRequest): CombineResponse {
         val allIds = listOf(request.primaryCandidateId) + request.secondaryCandidateIds
         val url = resolveLocation(accountId, TownFeatureId.COMBINE)
+        var beforePrimaryQty: Int? = null
         return executor.executeProjected(
             accountId = accountId,
             pageUrl = url,
             resolveAction = { _, _, page ->
                 val form = parser.combineForm(page) ?: invalid("조합 양식을 찾지 못했습니다.")
+                beforePrimaryQty = parser.parseCombine(page).primary.singleOrNull { it.id == request.primaryCandidateId }?.quantity
                 val groups = form.candidates.filter { it.selectionType == TownSelectionType.SELECT }
                     .groupBy { it.inputName }.values.toList()
                 if (groups.size < 4 || groups[0].none { it.id == request.primaryCandidateId } ||
@@ -88,7 +133,23 @@ class ShopService(
                     allIds.mapIndexed { index, id -> TownActionSelection(id, if (index == 0) request.quantity else 1) },
                 )
             },
-        ) { _, _, result, page -> parser.parseCombine(page).copy(result = TownActionResultResponse.from(result)) }
+        ) { html, _, result, page ->
+            val after = parser.parseCombine(page)
+            val parsedResult = resultParser.parseWithBareFallback(html, result, SHOP_RESULT_SIGNAL, SHOP_RESULT_NOISE)
+            val mapped = TownActionResultResponse.from(parsedResult)
+            val resolvedResult = if (mapped.status == "UNKNOWN") {
+                val afterPrimary = after.primary.singleOrNull { it.id == request.primaryCandidateId }
+                val consumed = beforePrimaryQty != null && (afterPrimary == null || (afterPrimary.quantity != null && afterPrimary.quantity < beforePrimaryQty!!))
+                if (consumed) {
+                    TownActionResultResponse("SUCCESS", listOf("아이템 조합을 완료했습니다."), emptyList(), refreshRequired = false)
+                } else {
+                    mapped
+                }
+            } else {
+                mapped
+            }
+            after.copy(result = resolvedResult)
+        }
     }
 
     private fun loadLiveCatalog(accountId: Long, shopId: ShopId): ShopResponse {
@@ -126,5 +187,7 @@ class ShopService(
 
     private companion object {
         const val TOWN_ENTRY_URL = "https://hof.zerosic.com/index.php?menu=town"
+        val SHOP_RESULT_SIGNAL = Regex("구입|구매|판매|조합|획득|지불|성공|실패|완료|부족|불가능|없습니다|소지금|Funds", RegexOption.IGNORE_CASE)
+        val SHOP_RESULT_NOISE = Regex("상점|목록|선택해|주의사항|조합할\\s*아이템", RegexOption.IGNORE_CASE)
     }
 }

@@ -20,6 +20,9 @@ class CardController(private val service: CardService, private val recovery: Hof
     @PostMapping("/change") fun change(@CurrentAccountId accountId: Long, @Valid @RequestBody request: CardChangeRequest) = recovery.execute(accountId) { service.change(accountId, request) }
     @GetMapping("/sell") fun sellPage(@CurrentAccountId accountId: Long) = recovery.execute(accountId) { service.loadSell(accountId) }
     @PostMapping("/sell") fun sell(@CurrentAccountId accountId: Long, @Valid @RequestBody request: CardSellRequest) = recovery.execute(accountId) { service.sell(accountId, request) }
-    @GetMapping("/soul-echo") fun soulEchoPage(@CurrentAccountId accountId: Long) = recovery.execute(accountId) { service.loadSoulEcho(accountId) }
+    @GetMapping("/soul-echo") fun soulEchoPage(
+        @CurrentAccountId accountId: Long,
+        @RequestParam(required = false) categoryCandidateId: String?,
+    ) = recovery.execute(accountId) { service.loadSoulEcho(accountId, categoryCandidateId) }
     @PostMapping("/soul-echo") fun soulEcho(@CurrentAccountId accountId: Long, @Valid @RequestBody request: SoulEchoFuseRequest) = recovery.execute(accountId) { service.fuseSoulEcho(accountId, request) }
 }

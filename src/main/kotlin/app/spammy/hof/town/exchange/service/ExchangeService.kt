@@ -3,6 +3,7 @@ package app.spammy.hof.town.exchange.service
 import app.spammy.hof.common.error.ApiException
 import app.spammy.hof.common.error.ErrorCode
 import app.spammy.hof.town.common.model.*
+import app.spammy.hof.town.common.parser.HofResultParser
 import app.spammy.hof.town.common.service.TownAuthenticatedExecutor
 import app.spammy.hof.town.common.service.TownLocationResolver
 import app.spammy.hof.town.exchange.dto.*
@@ -10,6 +11,7 @@ import app.spammy.hof.town.exchange.model.*
 import app.spammy.hof.town.exchange.parser.ExchangePageParser
 import app.spammy.hof.town.exchange.parser.ExchangeCategoryException
 import app.spammy.hof.town.exchange.parser.ExchangeContractException
+import app.spammy.hof.town.fishing.dto.TownActionResultResponse
 import org.springframework.stereotype.Service
 
 @Service
@@ -17,6 +19,7 @@ class ExchangeService(
     private val executor: TownAuthenticatedExecutor,
     private val locations: TownLocationResolver,
     private val parser: ExchangePageParser,
+    private val resultParser: HofResultParser = HofResultParser(),
 ) {
     fun load(accountId: Long, mode: ExchangeMode): ExchangeResponse = executor.loadProjected(accountId, url(mode)) { html, finalUrl, page ->
         ExchangeResponse.from(parse(mode, html, finalUrl, page))
@@ -52,6 +55,7 @@ class ExchangeService(
     fun trade(accountId: Long, mode: ExchangeMode, request: ExchangeTradeRequest): ExchangeResponse {
         if (mode == ExchangeMode.ANN) invalid("앤의 가게 action을 선택해 주세요.")
         if (mode in STATIC_CATALOG_MODES) return tradeStaticCatalog(accountId, mode, request)
+        var before: ExchangeSnapshot? = null
         return executor.executeResolvedProjectedWithScalars(
             accountId = accountId,
             pageUrl = url(mode),
@@ -59,6 +63,7 @@ class ExchangeService(
             requiredSubmitField = tradeSubmit(mode),
             resolve = { html, finalUrl, page ->
                 val snapshot = parser.parse(mode, html, finalUrl, page)
+                before = snapshot
                 validateCategory(snapshot, request.categoryCandidateId)
                 val row = snapshot.rows.singleOrNull { it.id == request.candidateId && it.selectable }
                     ?: invalid("현재 선택할 수 없는 교환 품목입니다.")
@@ -77,11 +82,14 @@ class ExchangeService(
                     "amount" to request.quantity.toString(),
                 )
             },
-        ) { html, finalUrl, result, page -> ExchangeResponse.from(parser.parse(mode, html, finalUrl, page, result)) }
+        ) { html, finalUrl, result, page ->
+            projectExchangeResult(mode, html, finalUrl, result, page, before)
+        }
     }
 
     private fun tradeStaticCatalog(accountId: Long, mode: ExchangeMode, request: ExchangeTradeRequest): ExchangeResponse {
         val categoryCandidateId = request.categoryCandidateId ?: invalid("현재 교환 분류를 선택해 주세요.")
+        var before: ExchangeSnapshot? = null
         return executor.executeMaterializedResolvedProjectedWithScalars(
             accountId = accountId,
             pageUrl = url(mode),
@@ -92,6 +100,7 @@ class ExchangeService(
             materialize = { html, finalUrl -> materialize(html, finalUrl, categoryCandidateId) },
             resolve = { html, finalUrl, page ->
                 val snapshot = parse(mode, html, finalUrl, page, categoryCandidateId = categoryCandidateId)
+                before = snapshot
                 validateCategory(snapshot, categoryCandidateId)
                 val row = snapshot.rows.singleOrNull { it.id == request.candidateId && it.selectable }
                     ?: invalid("현재 선택할 수 없는 교환 품목입니다.")
@@ -105,41 +114,86 @@ class ExchangeService(
                 )
             },
         ) { html, finalUrl, result, page ->
-            ExchangeResponse.from(parse(mode, html, finalUrl, page, result, categoryCandidateId))
+            projectExchangeResult(mode, html, finalUrl, result, page, before, categoryCandidateId)
         }
     }
 
-    fun exchangeLegacyGrade(accountId: Long, request: LegacyGradeExchangeRequest): ExchangeResponse = executor.executeProjected(
-        accountId = accountId,
-        pageUrl = url(ExchangeMode.LEGACY),
-        resolveAction = { html, finalUrl, page ->
-            val snapshot = parser.parse(ExchangeMode.LEGACY, html, finalUrl, page)
-            val action = snapshot.gradeActions.singleOrNull { it.id == request.gradeActionId }
-                ?: invalid("현재 HOF에서 제공하지 않는 등급 교환입니다.")
-            if (action.allowsTargetSelection || action.consumedItemsPerPress != 1) invalid("유물 등급 교환 계약이 변경되었습니다.")
-            TownActionRequest(action.id)
-        },
-    ) { html, finalUrl, result, page -> ExchangeResponse.from(parser.parse(ExchangeMode.LEGACY, html, finalUrl, page, result)) }
+    fun exchangeLegacyGrade(accountId: Long, request: LegacyGradeExchangeRequest): ExchangeResponse {
+        var before: ExchangeSnapshot? = null
+        return executor.executeProjected(
+            accountId = accountId,
+            pageUrl = url(ExchangeMode.LEGACY),
+            resolveAction = { html, finalUrl, page ->
+                val snapshot = parser.parse(ExchangeMode.LEGACY, html, finalUrl, page)
+                before = snapshot
+                val action = snapshot.gradeActions.singleOrNull { it.id == request.gradeActionId }
+                    ?: invalid("현재 HOF에서 제공하지 않는 등급 교환입니다.")
+                if (action.allowsTargetSelection || action.consumedItemsPerPress != 1) invalid("유물 등급 교환 계약이 변경되었습니다.")
+                TownActionRequest(action.id)
+            },
+        ) { html, finalUrl, result, page ->
+            projectExchangeResult(ExchangeMode.LEGACY, html, finalUrl, result, page, before)
+        }
+    }
 
-    fun annAction(accountId: Long, request: AnnActionRequest): ExchangeResponse = executor.executeProjected(
-        accountId = accountId,
-        pageUrl = url(ExchangeMode.ANN),
-        resolveAction = { html, finalUrl, page ->
-            val snapshot = parser.parse(ExchangeMode.ANN, html, finalUrl, page)
-            val group = snapshot.annActions.singleOrNull { it.type == request.action }
-                ?: invalid("현재 앤의 가게에서 제공하지 않는 action입니다.")
-            val selections = if (group.rows.any(ExchangeRow::selectable)) {
-                val id = request.candidateId ?: invalid("대상을 선택해 주세요.")
-                val row = group.rows.singleOrNull { it.id == id && it.selectable } ?: invalid("현재 선택할 수 없는 대상입니다.")
-                validateQuantity(request.quantity, row)
-                listOf(TownActionSelection(id, request.quantity))
-            } else {
-                if (request.candidateId != null || request.quantity != 1) invalid("이 action은 대상을 받지 않습니다.")
-                emptyList()
-            }
-            TownActionRequest(group.actionId, selections)
-        },
-    ) { html, finalUrl, result, page -> ExchangeResponse.from(parser.parse(ExchangeMode.ANN, html, finalUrl, page, result)) }
+    fun annAction(accountId: Long, request: AnnActionRequest): ExchangeResponse {
+        var before: ExchangeSnapshot? = null
+        return executor.executeProjected(
+            accountId = accountId,
+            pageUrl = url(ExchangeMode.ANN),
+            resolveAction = { html, finalUrl, page ->
+                val snapshot = parser.parse(ExchangeMode.ANN, html, finalUrl, page)
+                before = snapshot
+                val group = snapshot.annActions.singleOrNull { it.type == request.action }
+                    ?: invalid("현재 앤의 가게에서 제공하지 않는 action입니다.")
+                val selections = if (group.rows.any(ExchangeRow::selectable)) {
+                    val id = request.candidateId ?: invalid("대상을 선택해 주세요.")
+                    val row = group.rows.singleOrNull { it.id == id && it.selectable } ?: invalid("현재 선택할 수 없는 대상입니다.")
+                    validateQuantity(request.quantity, row)
+                    listOf(TownActionSelection(id, request.quantity))
+                } else {
+                    if (request.candidateId != null || request.quantity != 1) invalid("이 action은 대상을 받지 않습니다.")
+                    emptyList()
+                }
+                TownActionRequest(group.actionId, selections)
+            },
+        ) { html, finalUrl, result, page ->
+            projectExchangeResult(ExchangeMode.ANN, html, finalUrl, result, page, before)
+        }
+    }
+
+    private fun projectExchangeResult(
+        mode: ExchangeMode,
+        html: String,
+        finalUrl: String,
+        result: ParsedTownResult,
+        page: ParsedTownPage,
+        before: ExchangeSnapshot?,
+        categoryCandidateId: String? = null,
+    ): ExchangeResponse {
+        val parsedResult = resultParser.parseWithBareFallback(html, result, EXCHANGE_RESULT_SIGNAL, EXCHANGE_RESULT_NOISE)
+        val after = parse(mode, html, finalUrl, page, parsedResult, categoryCandidateId)
+        val response = ExchangeResponse.from(after)
+        if (response.result?.status != "UNKNOWN") return response
+        val prevHistory = before?.history.orEmpty()
+        val addedHistory = after.history.drop(prevHistory.size).ifEmpty {
+            after.history.filterNot { it in prevHistory }
+        }
+        val prevCurrencies = before?.ownedCurrencies.orEmpty().associate { it.label to it.quantity }
+        val currencySpent = after.ownedCurrencies.any { curr ->
+            val prev = prevCurrencies[curr.label]
+            prev != null && curr.quantity != null && curr.quantity < prev
+        }
+        return when {
+            addedHistory.isNotEmpty() -> response.copy(
+                result = TownActionResultResponse.from(ParsedTownResult(addedHistory, emptyList())).copy(refreshRequired = false),
+            )
+            currencySpent -> response.copy(
+                result = TownActionResultResponse("SUCCESS", listOf("교환을 완료했습니다."), emptyList(), refreshRequired = false),
+            )
+            else -> response
+        }
+    }
 
     private fun validateCategory(snapshot: ExchangeSnapshot, requested: String?) {
         val current = snapshot.currentCategoryId
@@ -187,5 +241,7 @@ class ExchangeService(
 
     private companion object {
         val STATIC_CATALOG_MODES = setOf(ExchangeMode.EMBLEM, ExchangeMode.EVENT)
+        val EXCHANGE_RESULT_SIGNAL = Regex("교환|획득|얻었|선물|개조|성공|실패|완료|부족|불가능|없습니다|지불|받았", RegexOption.IGNORE_CASE)
+        val EXCHANGE_RESULT_NOISE = Regex("교환상점|유물\\s*가게|앤의\\s*가게|목록|선택해|주의사항", RegexOption.IGNORE_CASE)
     }
 }
