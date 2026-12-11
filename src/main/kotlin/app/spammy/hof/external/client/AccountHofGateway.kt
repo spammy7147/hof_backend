@@ -63,6 +63,10 @@ class AccountHofGateway(
         }
     }
 
+    /** Home returns before projection, while keeping the same wire request and observation times. */
+    fun executeForHome(accountId: Long, request: HofRequest, cookies: Map<String, String>): DeferredCharacterRosterHofResponse =
+        executeTimed(accountId, request, cookies, timeProvider.now())
+
     private fun executeObserved(
         accountId: Long,
         request: HofRequest,
@@ -70,12 +74,22 @@ class AccountHofGateway(
         requestStartedAt: Instant,
         observeCharacterRoster: Boolean,
     ): DeferredCharacterRosterHofResponse {
+        val observed = executeTimed(accountId, request, cookies, requestStartedAt)
+        observe(accountId, observed.response, requestStartedAt, observed.responseObservedAt, observeCharacterRoster)
+        return observed
+    }
+
+    private fun executeTimed(
+        accountId: Long,
+        request: HofRequest,
+        cookies: Map<String, String>,
+        requestStartedAt: Instant,
+    ): DeferredCharacterRosterHofResponse {
         val chain = cookieChain.get()?.takeIf { it.accountId == accountId }
         patternLoads.beforeRequest(accountId, request)
         val response = gateway.execute(accountId, request, cookies + chain?.updates.orEmpty())
         chain?.updates?.putAll(response.setCookies)
         val responseObservedAt = timeProvider.now()
-        observe(accountId, response, requestStartedAt, responseObservedAt, observeCharacterRoster)
         return DeferredCharacterRosterHofResponse(response, requestStartedAt, responseObservedAt)
     }
 

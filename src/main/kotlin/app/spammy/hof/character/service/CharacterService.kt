@@ -153,6 +153,7 @@ class CharacterService(
         account: HofAccountEntity,
         roster: List<HofCharacter>,
         observedAt: Instant,
+        preserveNewerRecords: Boolean = false,
     ) {
         require(roster.isNotEmpty()) { "빈 캐릭터 명단으로 로컬 상태를 정리할 수 없습니다." }
 
@@ -162,6 +163,12 @@ class CharacterService(
 
         roster.forEach { observed ->
             val existing = existingByHofId[observed.id]
+            if (preserveNewerRecords) {
+                if (existing != null && existing.updatedAt.isAfter(observedAt)) return@forEach
+                if (existing == null && characterIdentityQueryRepository.findByAccountIdAndAnyHofCharacterId(account.id, observed.id) != null) {
+                    return@forEach
+                }
+            }
             val character = existing ?: CharacterEntity(
                 account = account,
                 hofCharacterId = observed.id,
@@ -199,6 +206,7 @@ class CharacterService(
 
         existingByHofId.values
             .filter { it.lifecycle == CharacterLifecycle.ACTIVE && it.hofCharacterId !in observedIds }
+            .filterNot { preserveNewerRecords && it.updatedAt.isAfter(observedAt) }
             .forEach { character ->
                 character.lifecycle = CharacterLifecycle.MISSING
                 character.missingSince = observedAt

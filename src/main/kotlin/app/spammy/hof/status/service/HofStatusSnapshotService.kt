@@ -1,6 +1,8 @@
 package app.spammy.hof.status.service
 
+import app.spammy.hof.account.entity.HofAccountEntity
 import app.spammy.hof.account.repository.AccountQueryRepository
+import app.spammy.hof.external.model.HofMainStatus
 import app.spammy.hof.external.parser.HofMainStatusParser
 import app.spammy.hof.status.dto.HofObservedStatusResponse
 import app.spammy.hof.status.entity.HofStatusSnapshotEntity
@@ -22,19 +24,18 @@ class HofStatusSnapshotService(
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     fun observe(accountId: Long, html: String, observedAt: Instant): Boolean {
         val parsed = parser.parse(html)
+        if (!parser.isComplete(parsed)) return false
+        val account = accounts.findByIdForUpdate(accountId) ?: return false
+        return recordLocked(account, parsed, observedAt)
+    }
+
+    internal fun recordLocked(account: HofAccountEntity, parsed: HofMainStatus, observedAt: Instant): Boolean {
+        if (!parser.isComplete(parsed)) return false
         val funds = parsed.funds ?: return false
         val timeCurrent = parsed.timeCurrent ?: return false
         val timeMax = parsed.timeMax ?: return false
-        if (
-            parsed.playerName == UNKNOWN_VALUE ||
-            parsed.work == UNKNOWN_VALUE ||
-            parsed.auction == UNKNOWN_VALUE
-        ) {
-            return false
-        }
 
-        val account = accounts.findByIdForUpdate(accountId) ?: return false
-        val existing = queries.findByAccountId(accountId)
+        val existing = queries.findByAccountId(account.id)
         if (existing != null && existing.observedAt > observedAt) return false
 
         val snapshot = existing?.apply {
@@ -62,8 +63,4 @@ class HofStatusSnapshotService(
     @Transactional(readOnly = true)
     fun findLatest(accountId: Long): HofObservedStatusResponse? =
         queries.findByAccountId(accountId)?.let(HofObservedStatusResponse::from)
-
-    private companion object {
-        const val UNKNOWN_VALUE = "Unknown"
-    }
 }

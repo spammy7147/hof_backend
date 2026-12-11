@@ -32,7 +32,7 @@ class CaptchaAutomationHook(
     }
 
     /** 캡차 답변 commit 뒤 typed 자동화가 최신 설정으로 재개할 수 있게 전달한다. */
-    fun answered(challenge: CaptchaChallengeEntity, confirmPass: Boolean = true) {
+    fun answered(challenge: CaptchaChallengeEntity, confirmPass: Boolean = true, skipLockedResume: Boolean = false) {
         if (confirmPass && challenge.challengeKind == KIND_VIGILANTE_PASS && challenge.answer != null) {
             passMaintenance.recordAuthenticationSuccess(
                 challenge.account.id,
@@ -42,7 +42,7 @@ class CaptchaAutomationHook(
         }
         challenge.automationResumePending = true
         afterCommit {
-            deliverTypedResumeSafely(challenge.account.id)
+            deliverTypedResumeSafely(challenge.account.id, skipLockedResume)
             if (confirmPass && challenge.challengeKind == KIND_VIGILANTE_PASS) {
                 deliverPassCompletionSafely(challenge.account.id)
             }
@@ -50,7 +50,7 @@ class CaptchaAutomationHook(
     }
 
     /** 유효 통행증을 다시 관측하면 이미 저장된 답안의 미완료 재개만 재시도한다. */
-    fun retryPendingResume(accountId: Long) = afterCommit { deliverTypedResumeSafely(accountId) }
+    fun retryPendingResume(accountId: Long, skipLocked: Boolean = false) = afterCommit { deliverTypedResumeSafely(accountId, skipLocked) }
 
     /** 캡차와 automation 변경이 commit된 뒤에만 다음 스냅샷 판단을 요청한다. */
     private fun afterCommit(action: () -> Unit) {
@@ -67,9 +67,10 @@ class CaptchaAutomationHook(
         )
     }
 
-    private fun deliverTypedResumeSafely(accountId: Long) {
+    private fun deliverTypedResumeSafely(accountId: Long, skipLocked: Boolean) {
         try {
-            typedCaptchaResumeService.resumeAfterCaptcha(accountId)
+            // If Home skips a busy row, the answer's persisted resume intent remains for the recovery scheduler.
+            typedCaptchaResumeService.resumeAfterCaptcha(accountId, skipLocked)
         } catch (exception: Exception) {
             log.warn(
                 "Typed captcha automation resume failed accountId={} errorType={}",

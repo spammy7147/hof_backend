@@ -1,5 +1,6 @@
 package app.spammy.hof.automation.service
 
+import app.spammy.hof.account.repository.AccountQueryRepository
 import app.spammy.hof.automation.convergence.AutomationActionConvergenceModule
 import app.spammy.hof.captcha.repository.CaptchaQueryRepository
 import app.spammy.hof.common.time.TimeProvider
@@ -13,13 +14,14 @@ class TypedCaptchaAutomationResumeService(
     private val convergenceModule: AutomationActionConvergenceModule,
     private val timeProvider: TimeProvider,
     private val captchaQueries: CaptchaQueryRepository,
+    private val accounts: AccountQueryRepository,
 ) {
     @Transactional(readOnly = true)
     fun findPendingAccountIds(): List<Long> = captchaQueries.findPendingAutomationResumeAccountIds()
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
-    fun resumeAfterCaptcha(accountId: Long): Boolean {
-        captchaQueries.findAccountByIdForUpdate(accountId) ?: return false
+    fun resumeAfterCaptcha(accountId: Long, skipLocked: Boolean = false): Boolean {
+        accounts.findByIdForUpdate(accountId, skipLocked) ?: return false
         val pending = captchaQueries.findPendingAutomationResumes(accountId)
         if (pending.isEmpty()) return false
         // 같은 계정의 새 challenge가 생겼으면 과거 답안으로 현재 관문을 열지 않는다.

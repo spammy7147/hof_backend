@@ -1,5 +1,6 @@
 package app.spammy.hof.captcha.service
 
+import app.spammy.hof.account.entity.HofAccountEntity
 import app.spammy.hof.account.repository.AccountQueryRepository
 import app.spammy.hof.captcha.dto.CaptchaPassMaintenanceResponse
 import app.spammy.hof.captcha.dto.CaptchaPassMaintenanceLifecycleState
@@ -37,12 +38,22 @@ class CaptchaPassMaintenanceService(
         requestStartedAt: Instant,
         responseObservedAt: Instant,
     ): Boolean {
-        val document = Jsoup.parse(html)
-        if (document.selectFirst("#menu") == null) return false
-        val observed = parser.parseVigilantePassState(document)
-        if (!observed.required && observed.remainingSeconds == null) return false
-
+        val observed = parseObservation(html) ?: return false
         val account = accounts.findByIdForUpdate(accountId) ?: return false
+        return recordObservationLocked(account, observed, requestStartedAt, responseObservedAt)
+    }
+
+    internal fun parseObservation(html: String): VigilantePassState? =
+        parser.parseVigilantePassState(Jsoup.parse(html)).takeIf { it.required || it.remainingSeconds != null }
+
+    internal fun recordObservationLocked(
+        account: HofAccountEntity,
+        observed: VigilantePassState,
+        requestStartedAt: Instant,
+        responseObservedAt: Instant,
+        onValidPassCommitted: (() -> Unit)? = null,
+    ): Boolean {
+        val accountId = account.id
         val existing = queries.findByAccountId(accountId)
         if (existing?.observedAt?.isAfter(requestStartedAt) == true) return false
 
@@ -88,9 +99,15 @@ class CaptchaPassMaintenanceService(
             state.notificationKey = null
         }
         commands.save(state)
-        if (!observed.required) events.publishEvent(CaptchaPassValidObservedEvent(accountId))
+        if (!observed.required) events.publishEvent(CaptchaPassValidObservedEvent(accountId, onValidPassCommitted))
         return true
     }
+
+    internal fun isLatestValidObservation(accountId: Long, observedAt: Instant): Boolean =
+        queries.findByAccountId(accountId)?.let {
+            it.passState == CaptchaPassMaintenanceEntity.PASS_VALID && it.observedAt == observedAt &&
+                it.validUntil?.isAfter(timeProvider.now()) == true
+        } == true
 
     @Transactional(readOnly = true)
     fun get(accountId: Long): CaptchaPassMaintenanceResponse {
@@ -479,4 +496,4 @@ data class CaptchaPassMaintenanceClaim(
     val token: String,
 )
 
-data class CaptchaPassValidObservedEvent(val accountId: Long)
+data class CaptchaPassValidObservedEvent(val accountId: Long, val onCommitted: (() -> Unit)? = null)

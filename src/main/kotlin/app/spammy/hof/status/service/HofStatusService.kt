@@ -3,15 +3,15 @@ package app.spammy.hof.status.service
 import app.spammy.hof.account.repository.AccountQueryRepository
 import app.spammy.hof.account.repository.CookieQueryRepository
 import app.spammy.hof.character.repository.CharacterQueryRepository
-import app.spammy.hof.character.service.DeferredHomeRosterObservation
+import app.spammy.hof.character.service.CharacterRosterObservationService
 import app.spammy.hof.common.error.ApiException
 import app.spammy.hof.common.error.ErrorCode
 import app.spammy.hof.common.time.TimeProvider
 import app.spammy.hof.external.client.AccountHofGateway
-import app.spammy.hof.external.client.DeferredCharacterRosterRequestException
 import app.spammy.hof.external.client.HofRequestFactory
 import app.spammy.hof.external.model.HofRequestOrigin
 import app.spammy.hof.external.parser.CharacterRosterParser
+import app.spammy.hof.external.parser.HofHtmlParser
 import app.spammy.hof.external.parser.HofMainStatusParser
 import app.spammy.hof.external.parser.LoginStateParser
 import app.spammy.hof.status.dto.HofStatusResponse
@@ -34,6 +34,7 @@ class HofStatusService(
     private val rosterParser: CharacterRosterParser,
     private val characterQueryRepository: CharacterQueryRepository,
     private val timeProvider: TimeProvider,
+    private val rosterObservations: CharacterRosterObservationService,
 ) {
     private val log = LoggerFactory.getLogger(HofStatusService::class.java)
 
@@ -44,13 +45,12 @@ class HofStatusService(
     fun fetch(
         accountId: Long,
         origin: HofRequestOrigin = HofRequestOrigin.INTERACTIVE,
-    ): HofStatusResponse = fetchStatus(accountId, origin, deferCharacterRoster = false).status
+    ): HofStatusResponse = fetchStatus(accountId, origin, deferHomeObservations = false).status
 
-    @Transactional(readOnly = true)
     fun fetchForHome(accountId: Long): HofHomeStatus =
-        fetchStatus(accountId, HofRequestOrigin.INTERACTIVE, deferCharacterRoster = true)
+        fetchStatus(accountId, HofRequestOrigin.INTERACTIVE, deferHomeObservations = true)
 
-    private fun fetchStatus(accountId: Long, origin: HofRequestOrigin, deferCharacterRoster: Boolean): HofHomeStatus {
+    private fun fetchStatus(accountId: Long, origin: HofRequestOrigin, deferHomeObservations: Boolean): HofHomeStatus {
         val account = accountQueryRepository.findById(accountId)
             ?: throw ApiException(ErrorCode.RESOURCE_NOT_FOUND, "HOF 계정을 찾지 못했습니다.")
         val cookies = cookieQueryRepository.findValueMapByAccountId(account.id)
@@ -61,13 +61,7 @@ class HofStatusService(
 
         log.info("HOF status requested accountId={} cookieNames={}", account.id, cookies.keys.sorted())
         val request = requestFactory.home(origin)
-        val deferred = if (deferCharacterRoster) {
-            try {
-                gateway.executeWithoutCharacterRosterObservation(account.id, request, cookies)
-            } catch (error: DeferredCharacterRosterRequestException) {
-                throw error.cause ?: error
-            }
-        } else null
+        val deferred = if (deferHomeObservations) gateway.executeForHome(account.id, request, cookies) else null
         val response = deferred?.response ?: gateway.execute(account.id, request, cookies)
         val loginState = loginStateParser.parse(response.body)
         if (!loginState.isLoggedIn) {
@@ -81,8 +75,12 @@ class HofStatusService(
         }
         val localByHofId = characterQueryRepository.findAllByAccountId(account.id).associateBy { it.hofCharacterId }
         val synchronizedCount = roster.count { localByHofId[it.id]?.detailSyncedAt != null }
+        val completeStatus = statusParser.isComplete(parsed)
+        val authoritativeRoster = deferred != null && completeStatus && response.statusCode in 200..299 &&
+            loginState.hasCharacterLinks && rosterObservations.isHofHome(response.finalUrl) &&
+            HofHtmlParser.hasCompletePageTerminator(response.body, response.finalUrl)
         // 보관·사라짐 기록은 남겨 두고, 현재 HOF 명단에서 상세가 없는 대상만 동기화한다.
-        val characterSyncRequired = synchronizedCount != roster.size
+        val characterSyncRequired = (deferred == null || authoritativeRoster) && synchronizedCount != roster.size
         log.info(
             "HOF status parsed accountId={} status={} playerName={} funds={} time={}/{} work={} auction={}",
             account.id,
@@ -108,17 +106,19 @@ class HofStatusService(
             characterSyncRequired = characterSyncRequired,
             observedAt = timeProvider.now(),
         )
-        val rosterObservation = deferred?.let {
-            DeferredHomeRosterObservation(
-                finalUrl = response.finalUrl,
-                roster = roster,
+        val observation = deferred?.let {
+            DeferredHomeObservation(
+                status = parsed.takeIf { completeStatus },
+                html = response.body,
+                roster = roster.takeIf { authoritativeRoster },
                 // 완료 헤더의 DB 시각과 정확히 비교할 수 있도록 같은 정밀도를 사용한다.
                 requestStartedAt = it.requestStartedAt.truncatedTo(ChronoUnit.MICROS),
+                responseObservedAt = it.responseObservedAt,
                 lastHofLoginAt = account.lastLoginAt,
             )
         }
-        return HofHomeStatus(status, rosterObservation)
+        return HofHomeStatus(status, observation)
     }
 }
 
-data class HofHomeStatus(val status: HofStatusResponse, val rosterObservation: DeferredHomeRosterObservation?)
+data class HofHomeStatus(val status: HofStatusResponse, val observation: DeferredHomeObservation?)

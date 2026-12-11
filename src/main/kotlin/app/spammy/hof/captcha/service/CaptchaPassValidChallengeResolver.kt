@@ -11,6 +11,7 @@ class CaptchaPassValidChallengeResolver(
 ) {
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
     fun onValidPass(event: CaptchaPassValidObservedEvent) {
-        captcha.resolveCurrentPassChallenge(event.accountId)
+        val onCommitted = event.onCommitted
+        if (onCommitted == null) captcha.resolveCurrentPassChallenge(event.accountId) else onCommitted()
     }
 }

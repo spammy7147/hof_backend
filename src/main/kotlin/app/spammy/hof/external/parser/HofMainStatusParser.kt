@@ -9,6 +9,10 @@ import org.springframework.stereotype.Component
  * HOF 홈 HTML에서 상단 상태바 정보를 파싱한다.
  */
 class HofMainStatusParser {
+    fun isComplete(status: HofMainStatus): Boolean =
+        status.funds != null && status.timeCurrent != null && status.timeMax != null &&
+            status.playerName != UNKNOWN_VALUE && status.work != UNKNOWN_VALUE && status.auction != UNKNOWN_VALUE
+
     /**
      * 플레이어명, Funds, Time, Work, Auction 값을 읽는다.
      */

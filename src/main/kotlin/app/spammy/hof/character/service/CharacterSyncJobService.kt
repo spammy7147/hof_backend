@@ -118,7 +118,7 @@ class CharacterSyncJobService(
         )
     }
 
-    /** 중단된 동일 job의 체크포인트 다음 캐릭터부터 다시 시작한다. */
+    /** 안정 대상이 있는 작업은 체크포인트 다음 캐릭터부터 이어간다. */
     @Transactional
     fun resumeSyncJob(accountId: Long, jobId: Long): CharacterSyncJobResponse {
         accountQueryRepository.findByIdForUpdate(accountId)
@@ -132,6 +132,15 @@ class CharacterSyncJobService(
                 throw ApiException(ErrorCode.INVALID_REQUEST, "현재 캐릭터의 설정 복구가 끝난 뒤 이어해 주세요.")
             }
         }
+        val failures = syncJobQueryRepository.findFailuresByJobId(job.id)
+        val restartDetail = job.syncMode == CharacterSyncMode.DETAIL && job.detailSyncTargets == null
+        if (restartDetail) {
+            // 이전 버전의 위치만으로는 순서가 바뀐 명단에서 완료한 대상을 알아낼 수 없다.
+            syncFailureRepository.deleteAll(failures)
+            job.lastCompletedRosterIndex = -1
+            job.rosterCount = 0
+            job.syncedCount = 0
+        }
         job.stopRequested = false
         job.status = CharacterSyncJobStatus.PENDING
         job.finishedAt = null
@@ -141,7 +150,7 @@ class CharacterSyncJobService(
         startAfterCommit(accountId, job.id)
         return job.toResponse(
             characters = characterService.findAll(accountId),
-            failedCharacterIds = syncJobQueryRepository.findFailuresByJobId(job.id).toFailedCharacterIds(),
+            failedCharacterIds = if (restartDetail) emptyList() else failures.toFailedCharacterIds(),
         )
     }
 
@@ -314,7 +323,7 @@ class CharacterSyncJobService(
                 check(roster.isNotEmpty() || saved.isEmpty()) { "HOF 홈에서 캐릭터 명단을 확인하지 못했습니다." }
                 roster.map { observed ->
                     checkNotNull(saved.singleOrNull { it.hofCharacterId == observed.id }) {
-                        "캐릭터 목록을 갱신하지 못했습니다. 목록 동기화 후 다시 시도해 주세요."
+                        ROSTER_NOT_SAVED
                     }.id
                 }
             }
@@ -409,11 +418,15 @@ class CharacterSyncJobService(
             val roster = rosterParser.parse(homeResponse.body)
             val saved = characterService.findAll(accountId).associateBy { it.hofCharacterId }
             check(roster.isNotEmpty() || saved.isEmpty()) { "HOF 홈에서 캐릭터 명단을 확인하지 못했습니다." }
-            job.detailSyncTargets?.let { targets ->
-                return@execute mapper.readValue(targets, object : TypeReference<List<DetailSyncTarget>>() {})
+            job.detailSyncTargets?.let { plan ->
+                val targets = mapper.readValue(plan, object : TypeReference<List<DetailSyncTarget>>() {})
+                check(targets.none { it.characterId == null }) { ROSTER_NOT_SAVED }
+                return@execute targets
             }
-            // 이전 버전의 작업은 처음 이어갈 때 기존 숫자 체크포인트를 새로 확보한 명단에 적용한다.
-            val targets = roster.map { DetailSyncTarget(saved[it.id]?.id, it.id) }
+            val targets = roster.map { observed ->
+                val id = checkNotNull(saved[observed.id]?.id) { ROSTER_NOT_SAVED }
+                DetailSyncTarget(id, observed.id)
+            }
             job.detailSyncTargets = mapper.writeValueAsString(targets)
             job.rosterCount = targets.size
             saveProgress(job)
@@ -566,6 +579,7 @@ class CharacterSyncJobService(
         name.lowercase()
 
     private companion object {
+        const val ROSTER_NOT_SAVED = "캐릭터 목록을 갱신하지 못했습니다. 목록 동기화 후 다시 시도해 주세요."
         val TERMINAL_STATUSES = setOf(
             CharacterSyncJobStatus.COMPLETED,
             CharacterSyncJobStatus.FAILED,

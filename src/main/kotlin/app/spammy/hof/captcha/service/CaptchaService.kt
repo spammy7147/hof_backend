@@ -28,6 +28,7 @@ import app.spammy.hof.external.model.HofRequest
 import app.spammy.hof.external.model.HofRequestOrigin
 import app.spammy.hof.external.parser.LoginStateParser
 import app.spammy.hof.town.common.service.AccountHofMutationFence
+import java.time.Instant
 import org.jsoup.nodes.Element
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Propagation
@@ -356,19 +357,28 @@ class CaptchaService(
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     fun resolveCurrentPassChallenge(accountId: Long): Boolean {
         captchaQueryRepository.findAccountByIdForUpdate(accountId) ?: return false
+        return resolveCurrentPassChallengeLocked(accountId)
+    }
+
+    internal fun resolveCurrentPassChallengeLocked(accountId: Long, passObservedAt: Instant? = null): Boolean {
+        val skipLockedResume = passObservedAt != null
         val challenge = captchaQueryRepository.findLatestActiveByAccountId(accountId)
             ?: run {
                 val answered = captchaQueryRepository.findLatestAnsweredWithActiveBattleGate(accountId)
-                if (answered != null) automationHook?.answered(answered, confirmPass = false)
-                else automationHook?.retryPendingResume(accountId)
+                if (answered != null && (passObservedAt == null || !answered.createdAt.isAfter(passObservedAt))) {
+                    automationHook?.answered(answered, confirmPass = false, skipLockedResume = skipLockedResume)
+                } else {
+                    automationHook?.retryPendingResume(accountId, skipLockedResume)
+                }
                 return false
             }
         if (challenge.challengeKind != KIND_VIGILANTE_PASS) return false
+        if (passObservedAt != null && challenge.createdAt.isAfter(passObservedAt)) return false
         challenge.status = STATUS_ANSWERED
         challenge.answer = null
         challenge.answeredAt = timeProvider.now()
         imageManager.deleteAfterCommit(accountId, challenge.id, challenge.preparationVersion)
-        automationHook?.answered(challenge, confirmPass = false)
+        automationHook?.answered(challenge, confirmPass = false, skipLockedResume = skipLockedResume)
         return true
     }
 
