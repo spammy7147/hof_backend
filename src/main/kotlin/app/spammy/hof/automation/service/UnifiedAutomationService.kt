@@ -5,6 +5,7 @@ import app.spammy.hof.automation.dto.*
 import app.spammy.hof.automation.entity.AdventureAutomationMapEntity
 import app.spammy.hof.automation.entity.AutomationEntryEntity
 import app.spammy.hof.automation.entity.AutomationType
+import app.spammy.hof.automation.entity.AutomationWaitReason
 import app.spammy.hof.automation.entity.AutomationWorkType
 import app.spammy.hof.automation.entity.automationEntryDisplayNames
 import app.spammy.hof.automation.entity.BattleAutomationMapEntity
@@ -48,6 +49,7 @@ import app.spammy.hof.party.repository.PartyPresetQueryRepository
 import app.spammy.hof.status.service.HofStatusSnapshotService
 import java.time.ZoneId
 import org.springframework.stereotype.Service
+import org.springframework.transaction.annotation.Propagation
 import org.springframework.transaction.annotation.Transactional
 
 /** 타입별 자동화 설정과 실행 생명주기의 권위 있는 애플리케이션 서비스다. */
@@ -86,6 +88,12 @@ class UnifiedAutomationService(
 
     @Transactional
     fun createEntry(accountId: Long, request: CreateAutomationEntryRequest): TypedAutomationAggregateResponse {
+        createEntrySilent(accountId, request)
+        return finalizeBatchSettingsUpdate(accountId)
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    internal fun createEntrySilent(accountId: Long, request: CreateAutomationEntryRequest): AutomationEntryEntity {
         val account = lockTypedAccount(accountId)
         val current = typedAutomationQueryRepository.findEntries(accountId)
         if (current.size >= MAX_AUTOMATION_ENTRIES) invalid("자동화 항목은 계정당 최대 100개까지 만들 수 있습니다.")
@@ -93,8 +101,8 @@ class UnifiedAutomationService(
             invalid("해당 자동화 유형은 이미 존재합니다.")
         }
         val now = timeProvider.now()
-        try {
-            typedEntryRepository.save(
+        return try {
+            val saved = typedEntryRepository.save(
                 AutomationEntryEntity(
                     account = account,
                     type = request.type,
@@ -105,11 +113,10 @@ class UnifiedAutomationService(
                 ),
             )
             typedEntryRepository.flush()
+            saved
         } catch (error: org.springframework.dao.DataIntegrityViolationException) {
             invalid("해당 자동화 유형은 이미 존재합니다.", error)
         }
-        enqueueSettingsWake(accountId)
-        return buildTypedAggregate(accountId)
     }
 
     @Transactional
@@ -118,6 +125,16 @@ class UnifiedAutomationService(
         entryId: Long,
         settingsRevision: String? = null,
     ): TypedAutomationAggregateResponse {
+        deleteEntrySilent(accountId, entryId, settingsRevision)
+        return finalizeBatchSettingsUpdate(accountId)
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    internal fun deleteEntrySilent(
+        accountId: Long,
+        entryId: Long,
+        settingsRevision: String? = null,
+    ) {
         lockTypedAccount(accountId)
         val target = (
             typedAutomationQueryRepository.findEntryForUpdate(accountId, entryId)
@@ -146,8 +163,6 @@ class UnifiedAutomationService(
             entry.priority = index
             entry.updatedAt = now
         }
-        enqueueSettingsWake(accountId)
-        return buildTypedAggregate(accountId)
     }
 
     private fun cancelUnsubmittedPreparedAction(accountId: Long, entryId: Long) {
@@ -278,6 +293,12 @@ class UnifiedAutomationService(
 
     @Transactional
     fun reorderEntries(accountId: Long, request: ReorderAutomationEntriesRequest): TypedAutomationAggregateResponse {
+        reorderEntriesSilent(accountId, request)
+        return finalizeBatchSettingsUpdate(accountId)
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    internal fun reorderEntriesSilent(accountId: Long, request: ReorderAutomationEntriesRequest) {
         lockTypedAccount(accountId)
         val current = typedAutomationQueryRepository.findEntries(accountId)
         val requested = request.entryIds
@@ -290,12 +311,16 @@ class UnifiedAutomationService(
         requested.forEachIndexed { index, id ->
             byId.getValue(id).also { it.priority = index; it.updatedAt = now }
         }
-        enqueueSettingsWake(accountId)
-        return buildTypedAggregate(accountId)
     }
 
     @Transactional
     fun updateQuest(accountId: Long, request: UpdateQuestAutomationRequest): TypedAutomationAggregateResponse {
+        updateQuestSilent(accountId, request)
+        return finalizeBatchSettingsUpdate(accountId)
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    internal fun updateQuestSilent(accountId: Long, request: UpdateQuestAutomationRequest) {
         lockTypedAccount(accountId)
         val entry = requireTypedEntry(accountId, AutomationType.QUEST)
         if (request.quests.size > MAX_SETTING_ITEMS) invalid("퀘스트 설정은 최대 100개까지 저장할 수 있습니다.")
@@ -397,22 +422,30 @@ class UnifiedAutomationService(
                 }
             }
         updateTypedEntry(entry, request.enabled)
-        enqueueSettingsWake(accountId)
-        return buildTypedAggregate(accountId)
     }
 
     @Transactional
     fun updateColosseum(accountId: Long, request: UpdateColosseumAutomationRequest): TypedAutomationAggregateResponse {
+        updateColosseumSilent(accountId, request)
+        return finalizeBatchSettingsUpdate(accountId)
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    internal fun updateColosseumSilent(accountId: Long, request: UpdateColosseumAutomationRequest) {
         lockTypedAccount(accountId)
         val entry = requireTypedEntry(accountId, AutomationType.COLOSSEUM)
         workLifecycle.stopForConfigurationChange(accountId, entry.id, emptySet(), wholeEntry = entry.enabled && !request.enabled)
         updateTypedEntry(entry, request.enabled)
-        enqueueSettingsWake(accountId)
-        return buildTypedAggregate(accountId)
     }
 
     @Transactional
     fun updateHomeQuests(accountId: Long, request: UpdateHomeQuestAutomationRequest): TypedAutomationAggregateResponse {
+        updateHomeQuestsSilent(accountId, request)
+        return finalizeBatchSettingsUpdate(accountId)
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    internal fun updateHomeQuestsSilent(accountId: Long, request: UpdateHomeQuestAutomationRequest) {
         lockTypedAccount(accountId)
         val entry = requireTypedEntry(accountId, AutomationType.HOME_QUEST)
         val normalized = request.quests.map { selection ->
@@ -451,15 +484,13 @@ class UnifiedAutomationService(
                 )
             }
         updateTypedEntry(entry, request.enabled)
-        enqueueSettingsWake(accountId)
-        return buildTypedAggregate(accountId)
     }
 
     @Transactional
     fun updateBattleMaps(accountId: Long, request: UpdateBattleMapAutomationRequest): TypedAutomationAggregateResponse {
         lockTypedAccount(accountId)
         val entry = requireTypedEntry(accountId, AutomationType.BATTLE_MAP)
-        return replaceBattleMaps(
+        replaceBattleMapsSilent(
             accountId,
             entry,
             entry.displayName,
@@ -467,6 +498,7 @@ class UnifiedAutomationService(
             request.maps,
             request.minimumRemainingTime,
         )
+        return finalizeBatchSettingsUpdate(accountId)
     }
 
     @Transactional
@@ -475,10 +507,20 @@ class UnifiedAutomationService(
         entryId: Long,
         request: UpdateBattleMapGroupRequest,
     ): TypedAutomationAggregateResponse {
+        updateBattleMapGroupSilent(accountId, entryId, request)
+        return finalizeBatchSettingsUpdate(accountId)
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    internal fun updateBattleMapGroupSilent(
+        accountId: Long,
+        entryId: Long,
+        request: UpdateBattleMapGroupRequest,
+    ): AutomationEntryEntity {
         lockTypedAccount(accountId)
         val entry = requireEntryOfType(accountId, entryId, AutomationType.BATTLE_MAP)
         requireSettingsRevision(entry, request.settingsRevision)
-        return replaceBattleMaps(
+        return replaceBattleMapsSilent(
             accountId,
             entry,
             normalizeDisplayName(request.displayName),
@@ -488,14 +530,14 @@ class UnifiedAutomationService(
         )
     }
 
-    private fun replaceBattleMaps(
+    private fun replaceBattleMapsSilent(
         accountId: Long,
         entry: AutomationEntryEntity,
         displayName: String?,
         enabled: Boolean,
         maps: List<BattleMapSettingRequest>,
         minimumRemainingTime: Int?,
-    ): TypedAutomationAggregateResponse {
+    ): AutomationEntryEntity {
         if (maps.size > MAX_SETTING_ITEMS) invalid("전투 맵 설정은 최대 100개까지 저장할 수 있습니다.")
         if (enabled && maps.isEmpty()) invalid("맵이 없는 묶음은 활성화할 수 없습니다.")
         if (minimumRemainingTime != null && minimumRemainingTime !in 1..MAX_BATTLE_MINIMUM_REMAINING_TIME) {
@@ -573,8 +615,7 @@ class UnifiedAutomationService(
         }
         entry.minimumRemainingTime = minimumRemainingTime
         updateTypedEntry(entry, enabled, displayName)
-        enqueueSettingsWake(accountId)
-        return buildTypedAggregate(accountId)
+        return entry
     }
 
     @Transactional
@@ -584,7 +625,8 @@ class UnifiedAutomationService(
     ): TypedAutomationAggregateResponse {
         lockTypedAccount(accountId)
         val entry = requireTypedEntry(accountId, AutomationType.ADVENTURE_MAP)
-        return replaceAdventureMaps(accountId, entry, entry.displayName, request.enabled, request.maps)
+        replaceAdventureMapsSilent(accountId, entry, entry.displayName, request.enabled, request.maps)
+        return finalizeBatchSettingsUpdate(accountId)
     }
 
     @Transactional
@@ -593,10 +635,20 @@ class UnifiedAutomationService(
         entryId: Long,
         request: UpdateAdventureMapGroupRequest,
     ): TypedAutomationAggregateResponse {
+        updateAdventureMapGroupSilent(accountId, entryId, request)
+        return finalizeBatchSettingsUpdate(accountId)
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    internal fun updateAdventureMapGroupSilent(
+        accountId: Long,
+        entryId: Long,
+        request: UpdateAdventureMapGroupRequest,
+    ): AutomationEntryEntity {
         lockTypedAccount(accountId)
         val entry = requireEntryOfType(accountId, entryId, AutomationType.ADVENTURE_MAP)
         requireSettingsRevision(entry, request.settingsRevision)
-        return replaceAdventureMaps(
+        return replaceAdventureMapsSilent(
             accountId,
             entry,
             normalizeDisplayName(request.displayName),
@@ -605,13 +657,13 @@ class UnifiedAutomationService(
         )
     }
 
-    private fun replaceAdventureMaps(
+    private fun replaceAdventureMapsSilent(
         accountId: Long,
         entry: AutomationEntryEntity,
         displayName: String?,
         enabled: Boolean,
         maps: List<AdventureMapSettingRequest>,
-    ): TypedAutomationAggregateResponse {
+    ): AutomationEntryEntity {
         if (maps.size > MAX_SETTING_ITEMS) invalid("모험맵 설정은 최대 100개까지 저장할 수 있습니다.")
         if (enabled && maps.isEmpty()) invalid("맵이 없는 묶음은 활성화할 수 없습니다.")
         val normalized = maps.map { map ->
@@ -675,8 +727,7 @@ class UnifiedAutomationService(
             )
         }
         updateTypedEntry(entry, enabled, displayName)
-        enqueueSettingsWake(accountId)
-        return buildTypedAggregate(accountId)
+        return entry
     }
 
     @Transactional
@@ -684,6 +735,15 @@ class UnifiedAutomationService(
         accountId: Long,
         request: UpdateFishingAutomationRequest,
     ): TypedAutomationAggregateResponse {
+        updateFishingSilent(accountId, request)
+        return finalizeBatchSettingsUpdate(accountId)
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    internal fun updateFishingSilent(
+        accountId: Long,
+        request: UpdateFishingAutomationRequest,
+    ) {
         lockTypedAccount(accountId)
         val entry = requireTypedEntry(accountId, AutomationType.FISHING)
         val old = typedAutomationQueryRepository.findFishingSetting(entry.id)
@@ -723,8 +783,6 @@ class UnifiedAutomationService(
             ))
         }
         updateTypedEntry(entry, request.enabled)
-        enqueueSettingsWake(accountId)
-        return buildTypedAggregate(accountId)
     }
 
     @Transactional
@@ -732,6 +790,15 @@ class UnifiedAutomationService(
         accountId: Long,
         request: UpdateUnionAutomationRequest,
     ): TypedAutomationAggregateResponse {
+        updateUnionSilent(accountId, request)
+        return finalizeBatchSettingsUpdate(accountId)
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    internal fun updateUnionSilent(
+        accountId: Long,
+        request: UpdateUnionAutomationRequest,
+    ) {
         lockTypedAccount(accountId)
         val entry = requireTypedEntry(accountId, AutomationType.UNION)
         if (request.maps.size > MAX_SETTING_ITEMS) invalid("유니온 맵 설정은 최대 100개까지 저장할 수 있습니다.")
@@ -776,8 +843,6 @@ class UnifiedAutomationService(
             )
         }
         updateTypedEntry(entry, request.enabled)
-        enqueueSettingsWake(accountId)
-        return buildTypedAggregate(accountId)
     }
 
     @Transactional
@@ -785,6 +850,15 @@ class UnifiedAutomationService(
         accountId: Long,
         request: UpdateRaidAutomationRequest,
     ): TypedAutomationAggregateResponse {
+        updateRaidSilent(accountId, request)
+        return finalizeBatchSettingsUpdate(accountId)
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    internal fun updateRaidSilent(
+        accountId: Long,
+        request: UpdateRaidAutomationRequest,
+    ) {
         lockTypedAccount(accountId)
         val entry = requireTypedEntry(accountId, AutomationType.RAID)
         if (request.targets.size > MAX_SETTING_ITEMS) invalid("레이드 설정은 최대 100개까지 저장할 수 있습니다.")
@@ -835,6 +909,10 @@ class UnifiedAutomationService(
             )
         }
         updateTypedEntry(entry, request.enabled)
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    internal fun finalizeBatchSettingsUpdate(accountId: Long): TypedAutomationAggregateResponse {
         enqueueSettingsWake(accountId)
         return buildTypedAggregate(accountId)
     }
@@ -911,57 +989,61 @@ class UnifiedAutomationService(
         val presetsById = presets.associateBy { it.id }
         val membersByPreset = presetMembers.groupBy { it.preset.id }
         val hofStatus = hofStatusSnapshots.findLatest(accountId)
-        val responses = entries.map { entry ->
-            val quests = if (entry.type == AutomationType.QUEST) {
-                typedAutomationQueryRepository.findQuestSelections(entry.id)
-            } else {
-                emptyList()
-            }
-            val homeQuests = if (entry.type == AutomationType.HOME_QUEST) {
-                typedAutomationQueryRepository.findHomeQuestSelections(entry.id)
-            } else {
-                emptyList()
-            }
-            val questMaps = typedAutomationQueryRepository.findQuestMaps(quests.map { it.id })
-                .groupBy { it.questSelection.id }
-            val battle = if (entry.type == AutomationType.BATTLE_MAP) {
-                typedAutomationQueryRepository.findBattleSettings(entry.id)
-            } else {
-                emptyList()
-            }
-            val adventure = if (entry.type == AutomationType.ADVENTURE_MAP) {
-                typedAutomationQueryRepository.findAdventureSettings(entry.id)
-            } else {
-                emptyList()
-            }
-            val fishingMaps = if (entry.type == AutomationType.FISHING) typedAutomationQueryRepository.findFishingMaps(entry.id) else emptyList()
-            val union = if (entry.type == AutomationType.UNION) {
-                typedAutomationQueryRepository.findUnionSettings(entry.id)
-            } else {
-                emptyList()
-            }
-            val raid = if (entry.type == AutomationType.RAID) {
-                typedAutomationQueryRepository.findRaidTargets(entry.id)
-            } else {
-                emptyList()
-            }
-            val adventureCatalog = if (adventure.isEmpty()) {
-                emptyMap()
-            } else {
-                battleMapQueryRepository.findMapsByCategoryIdAndMapCodePairs(
-                    adventure.map { it.categoryId to it.mapCode }.toSet(),
-                ).associateBy { it.categoryId to it.mapCode }
-            }
-            val unionCatalog = if (union.isEmpty()) {
-                emptyMap()
-            } else {
-                battleMapQueryRepository.findMapsByCategoryIdAndMapCodePairs(
-                    union.map { it.categoryId to it.mapCode }.toSet(),
-                ).associateBy { it.categoryId to it.mapCode }
-            }
-            val fishingCatalog = if (fishingMaps.isEmpty()) emptyMap() else battleMapQueryRepository
-                .findMapsByCategoryIdAndMapCodePairs(fishingMaps.map { it.categoryId to it.mapCode }.toSet())
+        val questEntryIds = entries.filter { it.type == AutomationType.QUEST }.map { it.id }
+        val homeQuestEntryIds = entries.filter { it.type == AutomationType.HOME_QUEST }.map { it.id }
+        val battleEntryIds = entries.filter { it.type == AutomationType.BATTLE_MAP }.map { it.id }
+        val adventureEntryIds = entries.filter { it.type == AutomationType.ADVENTURE_MAP }.map { it.id }
+        val fishingEntryIds = entries.filter { it.type == AutomationType.FISHING }.map { it.id }
+        val unionEntryIds = entries.filter { it.type == AutomationType.UNION }.map { it.id }
+        val raidEntryIds = entries.filter { it.type == AutomationType.RAID }.map { it.id }
+
+        val questsAll = typedAutomationQueryRepository.findQuestSelectionsByEntryIds(questEntryIds)
+        val questsByEntryId = questsAll.groupBy { it.entry.id }
+        val questMapsBySelectionId = typedAutomationQueryRepository.findQuestMaps(questsAll.map { it.id })
+            .groupBy { it.questSelection.id }
+        val homeQuestsByEntryId = typedAutomationQueryRepository.findHomeQuestSelectionsByEntryIds(homeQuestEntryIds)
+            .groupBy { it.entry.id }
+        val battleByEntryId = typedAutomationQueryRepository.findBattleSettingsByEntryIds(battleEntryIds)
+            .groupBy { it.entry.id }
+        val adventureAll = typedAutomationQueryRepository.findAdventureSettingsByEntryIds(adventureEntryIds)
+        val adventureByEntryId = adventureAll.groupBy { it.entry.id }
+        val fishingMapsAll = typedAutomationQueryRepository.findFishingMapsByEntryIds(fishingEntryIds)
+        val fishingMapsByEntryId = fishingMapsAll.groupBy { it.entry.id }
+        val unionAll = typedAutomationQueryRepository.findUnionSettingsByEntryIds(unionEntryIds)
+        val unionByEntryId = unionAll.groupBy { it.entry.id }
+        val raidByEntryId = typedAutomationQueryRepository.findRaidTargetsByEntryIds(raidEntryIds)
+            .groupBy { it.entry.id }
+
+        val catalogPairs = buildSet {
+            adventureAll.forEach { add(it.categoryId to it.mapCode) }
+            unionAll.forEach { add(it.categoryId to it.mapCode) }
+            fishingMapsAll.forEach { add(it.categoryId to it.mapCode) }
+        }
+        val mapCatalogByPair = if (catalogPairs.isEmpty()) {
+            emptyMap()
+        } else {
+            battleMapQueryRepository.findMapsByCategoryIdAndMapCodePairs(catalogPairs)
                 .associateBy { it.categoryId to it.mapCode }
+        }
+
+        val responses = entries.map { entry ->
+            val quests = questsByEntryId[entry.id].orEmpty()
+            val homeQuests = homeQuestsByEntryId[entry.id].orEmpty()
+            val battle = battleByEntryId[entry.id].orEmpty()
+            val adventure = adventureByEntryId[entry.id].orEmpty()
+            val fishingMaps = fishingMapsByEntryId[entry.id].orEmpty()
+            val union = unionByEntryId[entry.id].orEmpty()
+            val raid = raidByEntryId[entry.id].orEmpty()
+            val configuredBattleMaps = if (entry.type == AutomationType.BATTLE_MAP) {
+                battle.mapTo(hashSetOf()) { it.categoryId to it.mapCode }
+            } else {
+                emptySet()
+            }
+            val entryBattleMapProgress = if (configuredBattleMaps.isNotEmpty()) {
+                battleMapProgress.filter { (it.categoryId to it.mapCode) in configuredBattleMaps }
+            } else {
+                emptyList()
+            }
             val warnings = (
                 typedWarnings(
                     entry,
@@ -978,7 +1060,11 @@ class UnifiedAutomationService(
                 ) +
                     (if (entry.enabled && entry.type == AutomationType.QUEST) {
                         questAutomationPresetWarnings(
-                            questMaps.values.flatten(), primaryPresetId, presetsById, membersByPreset, validPresetIds,
+                            quests.flatMap { questMapsBySelectionId[it.id].orEmpty() },
+                            primaryPresetId,
+                            presetsById,
+                            membersByPreset,
+                            validPresetIds,
                         )
                     } else emptyList()) + holdWarningsByEntry[entry.id].orEmpty()
                 ).distinct()
@@ -994,7 +1080,7 @@ class UnifiedAutomationService(
                         selection.questKey,
                         selection.enabled,
                         selection.sourceOrder,
-                        questMaps[selection.id].orEmpty().map { map ->
+                        questMapsBySelectionId[selection.id].orEmpty().map { map ->
                             QuestMapSettingResponse(
                                 map.missionKey,
                                 map.categoryId,
@@ -1022,7 +1108,7 @@ class UnifiedAutomationService(
                         map.executionOrder,
                     )
                 },
-                battleMapProgress = if (entry.type == AutomationType.BATTLE_MAP) battleMapProgress else emptyList(),
+                battleMapProgress = entryBattleMapProgress,
                 adventureMaps = adventure.map { map ->
                     AdventureMapSettingResponse(
                         map.categoryId,
@@ -1030,12 +1116,12 @@ class UnifiedAutomationService(
                         map.presetMode,
                         map.partyPreset?.id,
                         map.executionOrder,
-                        adventureCatalog[map.categoryId to map.mapCode]?.name,
+                        mapCatalogByPair[map.categoryId to map.mapCode]?.name,
                     )
                 },
                 fishingMaps = fishingMaps.map { map -> FishingMapSettingResponse(
                     map.categoryId, map.mapCode, map.presetMode, map.partyPreset?.id, map.executionOrder,
-                    fishingCatalog[map.categoryId to map.mapCode]?.name,
+                    mapCatalogByPair[map.categoryId to map.mapCode]?.name,
                 ) },
                 unionMaps = union.map { map ->
                     UnionMapSettingResponse(
@@ -1044,7 +1130,7 @@ class UnifiedAutomationService(
                         map.presetMode,
                         map.partyPreset?.id,
                         map.executionOrder,
-                        unionCatalog[map.categoryId to map.mapCode]?.name,
+                        mapCatalogByPair[map.categoryId to map.mapCode]?.name,
                     )
                 },
                 raidTargets = raid.map { target ->
@@ -1067,7 +1153,7 @@ class UnifiedAutomationService(
         } else {
             typedAutomationQueryRepository.findActiveTypedAction(accountId)
         }
-        val currentAction = currentActionRow?.let(::typedCurrentAction)
+        val currentAction = currentActionRow?.let { typedCurrentAction(it, entries) }
         val today = timeProvider.now().atZone(KOREA_ZONE).toLocalDate()
         val latestRefresh = typedAutomationQueryRepository.findLatestAdventureRefresh(accountId)
         val dailyRefresh = AdventureDailyRefreshResponse(
@@ -1100,6 +1186,7 @@ class UnifiedAutomationService(
 
     private fun typedCurrentAction(
         row: app.spammy.hof.automation.entity.TypedAutomationActionRunEntity,
+        entries: List<AutomationEntryEntity>,
     ): TypedAutomationCurrentActionResponse? {
         val descriptor = try {
             actionLifecycleModule.restore(row, row.account.id).descriptor
@@ -1112,9 +1199,7 @@ class UnifiedAutomationService(
             kind = descriptor.storageKind,
             actionLabel = descriptor.actionLabel,
             entryDisplayName = row.entryDisplayName ?: row.entry?.let { entry ->
-                automationEntryDisplayNames(
-                    typedAutomationQueryRepository.findEntries(row.account.id),
-                )[entry.id]
+                automationEntryDisplayNames(entries)[entry.id]
             },
             questName = display?.questName,
             missionLabel = display?.missionLabel,
@@ -1451,11 +1536,16 @@ class UnifiedAutomationService(
         ?: throw ApiException(ErrorCode.RESOURCE_NOT_FOUND, "HOF 계정을 찾지 못했습니다.")
 
     private fun enqueueSettingsWake(accountId: Long) {
-        typedAutomationQueryRepository.lockRuntimeState(accountId)?.let { runtime ->
+        val runtime = typedAutomationQueryRepository.lockRuntimeState(accountId) ?: return
+        val inProtectedBackoff = runtime.authSuspended ||
+            runtime.waitReason == AutomationWaitReason.HOF_CONNECTION ||
+            runtime.stopReason in PROTECTED_WAKE_STOP_REASONS
+        if (runtime.lifecycleStatus != TypedAutomationLifecycle.RUNNING || inProtectedBackoff) {
+            return
+        }
+        if (runtime.nextAttemptAt != null || runtime.waitReason != null) {
             runtime.nextAttemptAt = null
             runtime.waitReason = null
-            runtime.warningText = null
-            runtime.lastError = null
             runtime.updatedAt = timeProvider.now()
         }
         automationOutboxService.enqueue(accountId, "SETTINGS_UPDATED")
@@ -1523,6 +1613,10 @@ class UnifiedAutomationService(
 
     private companion object {
         val KOREA_ZONE: ZoneId = ZoneId.of("Asia/Seoul")
+        val PROTECTED_WAKE_STOP_REASONS: Set<String> = setOf(
+            AutomationStopReason.AUTHENTICATION.name,
+            AutomationStopReason.CAPTCHA.name,
+        )
         const val MAX_CATEGORY_ID_LENGTH = 50
         const val MAX_MAP_CODE_LENGTH = 100
         const val MAX_DISPLAY_NAME_LENGTH = 100

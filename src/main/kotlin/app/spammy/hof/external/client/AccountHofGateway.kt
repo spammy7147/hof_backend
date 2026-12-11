@@ -97,6 +97,14 @@ class AccountHofGateway(
     fun observe(accountId: Long, response: HofHttpResponse, requestStartedAt: Instant, responseObservedAt: Instant) =
         observe(accountId, response, requestStartedAt, responseObservedAt, observeCharacterRoster = true)
 
+    /** 상태와 통행증 관측만 반영하고 캐릭터 명단 관측은 호출자가 지연 큐에 위임한다. */
+    fun observeWithoutCharacterRoster(
+        accountId: Long,
+        response: HofHttpResponse,
+        requestStartedAt: Instant,
+        responseObservedAt: Instant,
+    ) = observe(accountId, response, requestStartedAt, responseObservedAt, observeCharacterRoster = false)
+
     private fun observe(
         accountId: Long,
         response: HofHttpResponse,

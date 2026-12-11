@@ -86,17 +86,20 @@ class BattleRunService(
         accountId: Long,
         request: RunBattleRequest,
         origin: HofRequestOrigin = HofRequestOrigin.INTERACTIVE,
-    ): BattleResultResponse = mutationFence.execute(accountId) {
-        AccountHofGateway.withCookieChain(accountId) {
-            runBattleFenced(accountId, request, origin)
+    ): BattleResultResponse {
+        val submission = mutationFence.execute(accountId) {
+            AccountHofGateway.withCookieChain(accountId) {
+                submitBattleFenced(accountId, request, origin)
+            }
         }
+        return finalizeBattleResponse(request, submission)
     }
 
-    private fun runBattleFenced(
+    private fun submitBattleFenced(
         accountId: Long,
         request: RunBattleRequest,
         origin: HofRequestOrigin,
-    ): BattleResultResponse {
+    ): FencedBattleSubmission {
         check(!TransactionSynchronizationManager.isActualTransactionActive()) {
             "Battle HTTP submission must not run inside a database transaction."
         }
@@ -220,9 +223,28 @@ class BattleRunService(
             )
         }
 
+        return FencedBattleSubmission(
+            account = account,
+            category = category,
+            mapCode = mapCode,
+            playerName = playerName,
+            characters = characters,
+            battleResponse = battleResponse,
+        )
+    }
+
+    private fun finalizeBattleResponse(
+        request: RunBattleRequest,
+        submission: FencedBattleSubmission,
+    ): BattleResultResponse {
+        val account = submission.account
+        val category = submission.category
+        val mapCode = submission.mapCode
+        val characters = submission.characters
+        val battleResponse = submission.battleResponse
         val results = battleResultParser.parseAll(
             html = battleResponse.body,
-            playerName = playerName,
+            playerName = submission.playerName,
             baseUrl = battleResponse.finalUrl,
         )
         val result = results.first()
@@ -356,6 +378,15 @@ class BattleRunService(
 
     private fun fingerprint(body: String): String = HexFormat.of().formatHex(
         MessageDigest.getInstance("SHA-256").digest(body.toByteArray(StandardCharsets.UTF_8)),
+    )
+
+    private data class FencedBattleSubmission(
+        val account: HofAccountEntity,
+        val category: BattleCategoryId,
+        val mapCode: String,
+        val playerName: String?,
+        val characters: List<CharacterEntity>,
+        val battleResponse: HofHttpResponse,
     )
 
     private data class UnknownBattleResponseDiagnostics(

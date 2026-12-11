@@ -1,7 +1,11 @@
 package app.spammy.hof.scenario
 
 import app.spammy.hof.auth.service.JwtTokenService
+import app.spammy.hof.battle.repository.BattleLogQueryRepository
+import app.spammy.hof.common.time.TimeProvider
+import java.time.Instant
 import java.time.OffsetDateTime
+import java.time.ZoneOffset
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import org.junit.jupiter.api.Test
@@ -26,6 +30,8 @@ class BattleLogPaginationScenarioTest(
     @Autowired private val mapper: ObjectMapper,
     @Autowired private val jdbc: JdbcTemplate,
     @Autowired private val tokens: JwtTokenService,
+    @Autowired private val timeProvider: TimeProvider,
+    @Autowired private val battleLogQueryRepository: BattleLogQueryRepository,
 ) {
     @Test
     fun `전투 로그를 읽는 사이 새 기록이 생겨도 같은 결과의 이전 로그를 끝까지 읽는다`() {
@@ -85,6 +91,103 @@ class BattleLogPaginationScenarioTest(
         ).andExpect(status().isBadRequest).andExpect(jsonPath("$.code").value("INVALID_REQUEST"))
     }
 
+    @Test
+    fun `전투 로그 목록은 결과 필터 복합 인덱스가 존재하고 보관 HTML 여부만 정확히 반환한다`() {
+        val indexColumns = jdbc.queryForList(
+            """select lower(column_name) from information_schema.index_columns
+               where lower(table_name) = 'battle_logs'
+                 and lower(index_name) = 'idx_battle_logs_account_outcome_created'
+               order by ordinal_position asc""",
+            String::class.java,
+        )
+        assertEquals(listOf("account_id", "outcome", "created_at", "id"), indexColumns)
+
+        val account = account("battle-log-archive-flag")
+        val time = OffsetDateTime.parse("2026-12-11T02:00:00Z")
+        log(account, "보관 없음", time.minusSeconds(3), outcome = "DEFEAT")
+        log(account, "응답만 보관", time.minusSeconds(2), outcome = "DEFEAT", archivedHtml = "<html>summary</html>", detailArchiveStatus = "SUMMARY")
+        log(account, "상세만 보관", time.minusSeconds(1), outcome = "DEFEAT", detailHtml = "<html>detail</html>", detailArchiveStatus = "STORED")
+        log(account, "둘 다 보관", time, outcome = "DEFEAT", archivedHtml = "<html>summary</html>", detailHtml = "<html>detail</html>", detailArchiveStatus = "STORED")
+        val token = tokens.issue(account).value
+
+        val response = mvc.perform(
+            get("/api/battle/logs/page")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer $token")
+                .param("limit", "10").param("outcome", "DEFEAT"),
+        ).andExpect(status().isOk).andReturn().response
+        val rows = mapper.readTree(response.contentAsByteArray)["logs"]
+        assertEquals(
+            listOf(
+                "둘 다 보관" to true,
+                "상세만 보관" to true,
+                "응답만 보관" to true,
+                "보관 없음" to false,
+            ),
+            rows.values().map { it["title"].asString() to it["hasArchivedHtml"].asBoolean() },
+        )
+    }
+
+    @Test
+    fun `전투 통계는 단일 조건부 집계로 기간별 Funds와 전투 수를 계산하고 요약 생략 시 맵 결과만 반환한다`() {
+        val account = account("battle-stats-summary")
+        val other = account("battle-stats-other")
+        val now = timeProvider.now().atOffset(ZoneOffset.UTC)
+        log(account, "오늘 승리", now, outcome = "VICTORY", categoryId = "battle_map", mapCode = "0001", funds = 100)
+        log(account, "오늘 패배(Funds 없음)", now.minusSeconds(1), outcome = "DEFEAT", categoryId = "adventure_map", mapCode = "adv1", funds = null)
+        log(other, "타 계정 기록", now, outcome = "DEFEAT", categoryId = "adventure_map", mapCode = "adv1", funds = 999)
+        val token = tokens.issue(account).value
+
+        val full = mapper.readTree(
+            mvc.perform(
+                get("/api/battle/stats")
+                    .header(HttpHeaders.AUTHORIZATION, "Bearer $token")
+                    .param("adventurePeriod", "DAY"),
+            ).andExpect(status().isOk).andReturn().response.contentAsByteArray,
+        )
+        assertEquals(100L, full["dailyFunds"].asLong())
+        assertEquals(100L, full["weeklyFunds"].asLong())
+        assertEquals(100L, full["monthlyFunds"].asLong())
+        assertEquals(2L, full["dailyBattles"].asLong())
+        assertEquals(2L, full["weeklyBattles"].asLong())
+        assertEquals(2L, full["monthlyBattles"].asLong())
+        assertEquals(1, full["adventureMapOutcomes"].size())
+        assertEquals("adv1", full["adventureMapOutcomes"][0]["mapCode"].asString())
+        assertEquals(1L, full["adventureMapOutcomes"][0]["defeats"].asLong())
+
+        val mapOnly = mapper.readTree(
+            mvc.perform(
+                get("/api/battle/stats")
+                    .header(HttpHeaders.AUTHORIZATION, "Bearer $token")
+                    .param("adventurePeriod", "DAY")
+                    .param("includeFundsSummary", "false"),
+            ).andExpect(status().isOk).andReturn().response.contentAsByteArray,
+        )
+        assertEquals(0L, mapOnly["dailyFunds"].asLong())
+        assertEquals(0L, mapOnly["weeklyFunds"].asLong())
+        assertEquals(0L, mapOnly["monthlyFunds"].asLong())
+        assertEquals(0L, mapOnly["dailyBattles"].asLong())
+        assertEquals(0L, mapOnly["weeklyBattles"].asLong())
+        assertEquals(0L, mapOnly["monthlyBattles"].asLong())
+        assertEquals(1, mapOnly["adventureMapOutcomes"].size())
+        assertEquals("adv1", mapOnly["adventureMapOutcomes"][0]["mapCode"].asString())
+
+        // 월 경계를 걸친 주(weekSince < monthSince)에서도 주간 집계가 이전 달 월요일 기록을 누락하지 않는다.
+        val crossMonthAccount = account("battle-stats-cross-month")
+        val weekStart = Instant.parse("2026-04-27T15:00:00Z") // 2026-04-28 00:00 KST (Monday)
+        val monthStart = Instant.parse("2026-04-30T15:00:00Z") // 2026-05-01 00:00 KST
+        val dayStart = Instant.parse("2026-05-01T15:00:00Z") // 2026-05-02 00:00 KST
+        log(crossMonthAccount, "전월 월요일", weekStart.plusSeconds(60).atOffset(ZoneOffset.UTC), funds = 50)
+        log(crossMonthAccount, "당월 1일", monthStart.plusSeconds(60).atOffset(ZoneOffset.UTC), funds = 70)
+        log(crossMonthAccount, "오늘", dayStart.plusSeconds(60).atOffset(ZoneOffset.UTC), funds = 90)
+        val summary = battleLogQueryRepository.summarizeFundsAndBattles(crossMonthAccount, dayStart, weekStart, monthStart)
+        assertEquals(90L, summary.dailyFunds)
+        assertEquals(210L, summary.weeklyFunds)
+        assertEquals(160L, summary.monthlyFunds)
+        assertEquals(1L, summary.dailyBattles)
+        assertEquals(3L, summary.weeklyBattles)
+        assertEquals(2L, summary.monthlyBattles)
+    }
+
     private fun page(token: String, cursor: String? = null, limit: String = "1"): JsonNode {
         val request = get("/api/battle/logs/page")
             .header(HttpHeaders.AUTHORIZATION, "Bearer $token")
@@ -105,11 +208,24 @@ class BattleLogPaginationScenarioTest(
         return requireNotNull(jdbc.queryForObject("select id from hof_accounts where login_id = ?", Long::class.java, loginId))
     }
 
-    private fun log(accountId: Long, title: String, createdAt: OffsetDateTime, outcome: String = "VICTORY") {
+    private fun log(
+        accountId: Long,
+        title: String,
+        createdAt: OffsetDateTime,
+        outcome: String = "VICTORY",
+        archivedHtml: String? = null,
+        detailHtml: String? = null,
+        detailArchiveStatus: String = "NONE",
+        categoryId: String = "battle",
+        mapCode: String = "0001",
+        funds: Int? = null,
+    ) {
         jdbc.update(
-            """insert into battle_logs (account_id, category_id, map_code, map_name_snapshot, outcome, title, created_at)
-               values (?, 'battle', '0001', '시나리오 맵', ?, ?, ?)""",
-            accountId, outcome, title, createdAt,
+            """insert into battle_logs (
+                   account_id, category_id, map_code, map_name_snapshot, outcome, title, created_at,
+                   archived_html, detail_html, detail_archive_status, funds
+               ) values (?, ?, ?, '시나리오 맵', ?, ?, ?, ?, ?, ?, ?)""",
+            accountId, categoryId, mapCode, outcome, title, createdAt, archivedHtml, detailHtml, detailArchiveStatus, funds,
         )
     }
 }

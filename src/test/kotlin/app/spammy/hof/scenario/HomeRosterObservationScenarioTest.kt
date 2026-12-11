@@ -1,9 +1,11 @@
 package app.spammy.hof.scenario
 
 import app.spammy.hof.account.repository.AccountQueryRepository
+import app.spammy.hof.account.service.HofAccountService
 import app.spammy.hof.auth.dto.TokenResponse
 import app.spammy.hof.captcha.entity.CaptchaChallengeEntity
 import app.spammy.hof.captcha.repository.CaptchaChallengeRepository
+import app.spammy.hof.captcha.service.CaptchaPassStatusRefresher
 import app.spammy.hof.captcha.service.CaptchaPassValidObservedEvent
 import app.spammy.hof.character.entity.CharacterSyncJobEntity
 import app.spammy.hof.character.entity.CharacterSyncJobStatus
@@ -49,6 +51,7 @@ import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get as httpGet
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
+import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate
 import org.springframework.transaction.event.TransactionPhase
 import org.springframework.transaction.event.TransactionalEventListener
@@ -70,6 +73,8 @@ class HomeRosterObservationScenarioTest(
     @Autowired private val challenges: CaptchaChallengeRepository,
     @Autowired private val passCommitGates: PassCommitGates,
     @Autowired private val transaction: TransactionTemplate,
+    @Autowired private val accountService: HofAccountService,
+    @Autowired private val passStatusRefresher: CaptchaPassStatusRefresher,
 ) {
     @Test
     fun `전체 상세 동기화 중 다음 캐릭터의 HOF ID가 바뀌면 이전 ID를 다시 조회하거나 복원하지 않는다`() {
@@ -482,6 +487,48 @@ class HomeRosterObservationScenarioTest(
         assertEquals(1, newHome.calls.get())
     }
 
+    @Test
+    fun `로그인과 재인증과 통행증 상태 갱신은 HOF HTTP 대기 중 DB 트랜잭션을 잡지 않고 명단 관측은 잠금 밖으로 지연한다`() {
+        gateway.txActiveDuringHttp.clear()
+        val session = login("no-tx-during-http")
+        assertEquals(
+            listOf(false, false),
+            gateway.txActiveDuringHttp[session.accountId]?.toList(),
+            "로그인의 홈·인증 HTTP 호출 중에는 DB 트랜잭션이 활성화되어 있으면 안 된다",
+        )
+        assertEquals(listOf("101"), session.activeRoster())
+
+        gateway.txActiveDuringHttp.remove(session.accountId)
+        accountService.reauthenticate(session.accountId)
+        assertEquals(
+            listOf(false, false),
+            gateway.txActiveDuringHttp[session.accountId]?.toList(),
+            "재인증 HTTP 호출 중에는 DB 트랜잭션이 활성화되어 있으면 안 된다",
+        )
+
+        gateway.txActiveDuringHttp.remove(session.accountId)
+        gateway.homes[session.accountId] = Home(characterId = "909", funds = 909, time = 909, pass = "0:24:06")
+        withAccountChange(session.accountId) {
+            // 계정 변경 잠금이 잡혀 있어도 /api/captcha/pass-maintenance/refresh(HofStatusService.fetch)는 블로킹하지 않고
+            // 통행증 상태를 동기 반영한 뒤 캐릭터 명단 관측만 DeferredHomeObservations로 지연한다.
+            val refreshed = session.submit("/api/captcha/pass-maintenance/refresh")
+            assertEquals("VALID", refreshed["passState"].asString())
+            assertEquals(
+                listOf(false),
+                gateway.txActiveDuringHttp[session.accountId]?.toList(),
+                "HofStatusService.fetch HTTP 호출 중에는 DB 트랜잭션이 활성화되어 있으면 안 된다",
+            )
+            assertEquals(true, read(session.get("/api/status/roster-observation"))["pending"].asBoolean())
+            assertEquals(listOf("101"), session.activeRoster())
+
+            // CaptchaPassStatusRefresher.refresh 도 즉시 갱신된 통행증 관측 시각을 확인한다.
+            passStatusRefresher.refresh(session.accountId)
+        }
+
+        session.awaitRosterObservation()
+        assertEquals(listOf("909"), session.activeRoster())
+    }
+
     private fun <T> withAccountChange(accountId: Long, scenario: (ExecutorService) -> T): T {
         val acquired = CountDownLatch(1)
         val release = CountDownLatch(1)
@@ -631,8 +678,11 @@ class HomeRosterObservationScenarioTest(
         val accounts = ConcurrentHashMap<String, Long>()
         val details = ConcurrentHashMap<Long, DetailRequests>()
         val loginHomes = ConcurrentHashMap<String, Home>()
+        val txActiveDuringHttp = ConcurrentHashMap<Long, CopyOnWriteArrayList<Boolean>>()
 
         override fun execute(accountId: Long, request: HofRequest, cookies: Map<String, String>): HofHttpResponse {
+            txActiveDuringHttp.computeIfAbsent(accountId) { CopyOnWriteArrayList() }
+                .add(TransactionSynchronizationManager.isActualTransactionActive())
             if (request.method == HofHttpMethod.POST && "Login" in request.formFields) {
                 val loginId = request.formFields.getValue("id")
                 accounts[loginId] = accountId
