@@ -63,6 +63,9 @@ class CharacterSyncJobEntity(
     @Column(name = "deep_sync_targets", columnDefinition = "text")
     var deepSyncTargets: String? = null,
 
+    @Column(name = "detail_sync_targets", columnDefinition = "text")
+    var detailSyncTargets: String? = null,
+
     @Column(name = "current_operation_job_id")
     var currentOperationJobId: Long? = null,
 )

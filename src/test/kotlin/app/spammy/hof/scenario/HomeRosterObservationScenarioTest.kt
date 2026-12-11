@@ -2,6 +2,9 @@ package app.spammy.hof.scenario
 
 import app.spammy.hof.account.repository.AccountQueryRepository
 import app.spammy.hof.auth.dto.TokenResponse
+import app.spammy.hof.character.entity.CharacterSyncJobEntity
+import app.spammy.hof.character.entity.CharacterSyncJobStatus
+import app.spammy.hof.character.repository.CharacterSyncJobRepository
 import app.spammy.hof.common.time.TimeProvider
 import app.spammy.hof.external.client.HofGateway
 import app.spammy.hof.external.model.HofHttpMethod
@@ -11,8 +14,10 @@ import app.spammy.hof.town.common.service.AccountHofMutationFence
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit.MILLISECONDS
@@ -50,8 +55,102 @@ class HomeRosterObservationScenarioTest(
     @Autowired private val mutationFence: AccountHofMutationFence,
     @Autowired private val clock: RequestClock,
     @Autowired private val accounts: AccountQueryRepository,
+    @Autowired private val syncJobs: CharacterSyncJobRepository,
     @Autowired private val transaction: TransactionTemplate,
 ) {
+    @Test
+    fun `전체 상세 동기화 중 다음 캐릭터의 HOF ID가 바뀌면 이전 ID를 다시 조회하거나 복원하지 않는다`() {
+        val session = login("detail-sync-relinked")
+        gateway.homes[session.accountId] = Home(
+            characterId = "101", funds = 100, time = 200, otherCharacterIds = listOf("202", "303"),
+        )
+        val details = DetailRequests()
+        gateway.details[session.accountId] = details
+        val jobId = session.submit("/api/characters/sync-jobs")["jobId"].asLong()
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+            check(details.firstRequested.await(5, SECONDS))
+            val previous = session.recordId("202")
+            val waiter = CompletableFuture<Thread>()
+            val link = worker.submit {
+                waiter.complete(Thread.currentThread())
+                session.submit("/api/characters/identity/link", mapOf("characterId" to previous, "newHofCharacterId" to "404"))
+            }
+            awaitAccountChangeWaiter(waiter.get(5, SECONDS))
+
+            details.releaseFirst.countDown()
+            link.get(5, SECONDS)
+            val completed = session.awaitSyncJob(jobId, "completed")
+            assertEquals(listOf("101", "303"), details.requested.toList())
+            assertEquals(2, completed["syncedCount"].asInt())
+            assertEquals(listOf("202"), completed["failedCharacterIds"].asSequence().map { it.asString() }.toList())
+            assertEquals(setOf("101", "303", "404"), session.allRoster())
+            assertEquals(previous, session.recordId("404"))
+        } finally {
+            details.releaseFirst.countDown()
+            worker.shutdown()
+            check(worker.awaitTermination(10, SECONDS))
+        }
+    }
+
+    @Test
+    fun `전체 상세 동기화는 진행 중인 캐릭터를 마친 뒤 중지하고 명단 순서가 바뀌어도 남은 기록만 이어간다`() {
+        val session = login("detail-sync-resume")
+        gateway.homes[session.accountId] = Home(
+            characterId = "101", funds = 100, time = 200, otherCharacterIds = listOf("202", "303"),
+        )
+        val details = DetailRequests()
+        gateway.details[session.accountId] = details
+        val jobId = session.submit("/api/characters/sync-jobs")["jobId"].asLong()
+        try {
+            check(details.firstRequested.await(5, SECONDS))
+            val stop = session.submit("/api/characters/sync-jobs/$jobId/stop")
+            assertEquals(true, stop["stopRequested"].asBoolean())
+        } finally {
+            details.releaseFirst.countDown()
+        }
+        val stopped = session.awaitSyncJob(jobId, "stopped")
+        assertEquals(0, stopped["lastCompletedRosterIndex"].asInt())
+        assertEquals(listOf("101"), details.requested.toList())
+
+        gateway.homes[session.accountId] = Home(
+            characterId = "303", funds = 100, time = 200, otherCharacterIds = listOf("101", "202", "404"),
+        )
+        session.submit("/api/characters/sync-jobs/$jobId/resume")
+        val completed = session.awaitSyncJob(jobId, "completed")
+        assertEquals(2, completed["lastCompletedRosterIndex"].asInt())
+        assertEquals(3, completed["syncedCount"].asInt())
+        assertEquals(listOf("101", "202", "303"), details.requested.toList())
+        assertEquals(setOf("101", "202", "303", "404"), session.allRoster())
+    }
+
+    @Test
+    fun `이전 버전에서 중지한 상세 작업은 저장된 체크포인트 다음 캐릭터부터 이어간다`() {
+        val session = login("detail-sync-legacy-resume")
+        gateway.homes[session.accountId] = Home(
+            characterId = "101", funds = 100, time = 200, otherCharacterIds = listOf("202", "303"),
+        )
+        val details = DetailRequests().also { it.releaseFirst.countDown() }
+        gateway.details[session.accountId] = details
+        val jobId = requireNotNull(transaction.execute {
+            syncJobs.save(CharacterSyncJobEntity(
+                account = requireNotNull(accounts.findById(session.accountId)),
+                status = CharacterSyncJobStatus.STOPPED,
+                startedAt = clock.now(),
+                rosterCount = 3,
+                syncedCount = 1,
+                stopRequested = true,
+                lastCompletedRosterIndex = 0,
+            )).id
+        })
+
+        session.submit("/api/characters/sync-jobs/$jobId/resume")
+        val completed = session.awaitSyncJob(jobId, "completed")
+        assertEquals(2, completed["lastCompletedRosterIndex"].asInt())
+        assertEquals(3, completed["syncedCount"].asInt())
+        assertEquals(listOf("202", "303"), details.requested.toList())
+    }
+
     @Test
     fun `홈 상태는 계정 변경 잠금이 풀리기 전에 반환되고 명단은 이어서 반영된다`() {
         val session = login("home-roster-fence")
@@ -229,6 +328,17 @@ class HomeRosterObservationScenarioTest(
         }
     }
 
+    private fun awaitAccountChangeWaiter(waiter: Thread) {
+        val deadline = System.nanoTime() + SECONDS.toNanos(5)
+        do {
+            if (waiter.state == Thread.State.WAITING && waiter.stackTrace.any {
+                    it.className == AccountHofMutationFence::class.java.name
+                }) return
+            LockSupport.parkNanos(MILLISECONDS.toNanos(10))
+        } while (System.nanoTime() < deadline)
+        error("계정 변경 요청이 잠금을 기다리지 않았습니다.")
+    }
+
     private fun login(loginId: String): Session {
         val response = mvc.perform(
             post("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
@@ -249,6 +359,29 @@ class HomeRosterObservationScenarioTest(
         ).andExpect(status().isOk).andReturn().response
 
         fun fetchAt(requestedAt: Instant): MockHttpServletResponse = clock.at(requestedAt) { get("/api/status") }
+
+        fun submit(path: String, body: Map<String, Any> = emptyMap()): JsonNode = read(
+            mvc.perform(
+                post(path).header(HttpHeaders.AUTHORIZATION, "Bearer ${tokens.accessToken}")
+                    .contentType(MediaType.APPLICATION_JSON).content(mapper.writeValueAsBytes(body)),
+            ).andExpect(status().isOk).andReturn().response,
+        )
+
+        fun recordId(hofCharacterId: String): Long = read(get("/api/characters"))
+            .single { it["hofCharacterId"].asString() == hofCharacterId }["id"].asLong()
+
+        fun awaitSyncJob(jobId: Long, status: String): JsonNode {
+            val deadline = System.nanoTime() + SECONDS.toNanos(10)
+            do {
+                val job = read(get("/api/characters/sync-jobs/$jobId"))
+                if (job["status"].asString() in setOf("completed", "failed", "stopped")) {
+                    assertEquals(status, job["status"].asString(), job.toString())
+                    return job
+                }
+                LockSupport.parkNanos(MILLISECONDS.toNanos(20))
+            } while (System.nanoTime() < deadline)
+            error("캐릭터 동기화 작업이 끝나지 않았습니다.")
+        }
 
         fun activeRoster(): List<String> = read(get("/api/characters?lifecycle=ACTIVE"))
             .asSequence().map { it["hofCharacterId"].asString() }.toList()
@@ -274,7 +407,13 @@ class HomeRosterObservationScenarioTest(
         }
     }
 
-    class Home(val characterId: String, val funds: Int, val time: Int, val release: CountDownLatch? = null) {
+    class Home(
+        val characterId: String,
+        val funds: Int,
+        val time: Int,
+        val release: CountDownLatch? = null,
+        val otherCharacterIds: List<String> = emptyList(),
+    ) {
         val requested = CountDownLatch(1)
         val calls = AtomicInteger()
 
@@ -283,14 +422,32 @@ class HomeRosterObservationScenarioTest(
             url,
             """<div id="menu2"><div><span>테스트 유저</span><span>Funds: $$funds</span>
                 <span>Time: $time / 3000</span><span>Work: 없음</span><span>Auction: 없음</span></div></div>
-                <a href="?char=$characterId">캐릭터 $characterId</a>""",
+                """ + (listOf(characterId) + otherCharacterIds).joinToString("") { id ->
+                """<a href="?char=$id">캐릭터 $id</a>"""
+            },
             cookies,
         )
+    }
+
+    class DetailRequests {
+        val requested = CopyOnWriteArrayList<String>()
+        val firstRequested = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+
+        fun respond(request: HofRequest, characterId: String): HofHttpResponse {
+            requested += characterId
+            if (requested.size == 1) {
+                firstRequested.countDown()
+                check(releaseFirst.await(10, SECONDS))
+            }
+            return HofHttpResponse(200, request.url, "<h1>캐릭터 $characterId</h1>", emptyMap())
+        }
     }
 
     class HomeGateway : HofGateway {
         val homes = ConcurrentHashMap<Long, Home>()
         val accounts = ConcurrentHashMap<String, Long>()
+        val details = ConcurrentHashMap<Long, DetailRequests>()
 
         override fun execute(accountId: Long, request: HofRequest, cookies: Map<String, String>): HofHttpResponse {
             if (request.method == HofHttpMethod.POST && "Login" in request.formFields) {
@@ -299,6 +456,10 @@ class HomeRosterObservationScenarioTest(
             }
             check(request.method == HofHttpMethod.GET)
             if (cookies.isEmpty()) return HofHttpResponse(200, request.url, "", mapOf("PHPSESSID" to "fixture"))
+            if ("?char=" in request.url) {
+                val characterId = request.url.substringAfter("?char=").substringBefore('&')
+                return details.getValue(accountId).respond(request, characterId)
+            }
             val home = homes.getValue(accountId)
             home.calls.incrementAndGet()
             home.requested.countDown()

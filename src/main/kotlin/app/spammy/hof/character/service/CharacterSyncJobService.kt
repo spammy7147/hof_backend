@@ -1,7 +1,5 @@
 package app.spammy.hof.character.service
 
-import app.spammy.hof.account.entity.HofCookieEntity
-import app.spammy.hof.account.entity.HofAccountEntity
 import app.spammy.hof.account.repository.AccountQueryRepository
 import app.spammy.hof.account.repository.CookieQueryRepository
 import app.spammy.hof.character.dto.CharacterResponse
@@ -212,14 +210,18 @@ class CharacterSyncJobService(
         if (!startingJobIds.add(jobId)) return
 
         taskExecutor.execute {
-            runCatching { runJob(jobId) }
-                .onFailure {
+            try {
+                runCatching { runJob(jobId) }.onFailure {
                     log.warn("Character sync job failed accountId={} jobId={} error={}", accountId, jobId, it.message)
                     failJob(jobId, it.message ?: "캐릭터 동기화 작업이 실패했습니다.")
                 }
-                .also {
-                    startingJobIds.remove(jobId)
+            } finally {
+                startingJobIds.remove(jobId)
+                // STOPPED 저장 직후 이어하기가 들어오면 기존 실행기의 종료 뒤 시작한다.
+                if (syncJobQueryRepository.findById(jobId)?.status == CharacterSyncJobStatus.PENDING) {
+                    startPendingJob(accountId, jobId)
                 }
+            }
         }
     }
 
@@ -235,21 +237,13 @@ class CharacterSyncJobService(
         )
     }
 
-    private fun saveProgress(job: CharacterSyncJobEntity) {
-        if (job.syncMode == CharacterSyncMode.DEEP) batchDeepSync.saveProgress(job)
-        else syncJobRepository.save(job)
-    }
+    private fun saveProgress(job: CharacterSyncJobEntity) = batchDeepSync.saveProgress(job)
 
     private fun runJob(jobId: Long) {
         val job = syncJobQueryRepository.findById(jobId)
             ?: throw ApiException(ErrorCode.RESOURCE_NOT_FOUND, "캐릭터 동기화 작업을 찾지 못했습니다.")
         val accountId = job.account.id
-        val account = accountQueryRepository.findById(accountId)
-            ?: throw ApiException(ErrorCode.RESOURCE_NOT_FOUND, "HOF 계정을 찾지 못했습니다.")
-        val cookies = cookieQueryRepository.findValueMapByAccountId(accountId)
-        if (cookies.isEmpty()) {
-            throw ApiException(ErrorCode.HOF_SESSION_EXPIRED, "저장된 HOF 로그인 쿠키가 없습니다.")
-        }
+        val deepCookies = if (job.syncMode == CharacterSyncMode.DEEP) loadCookies(accountId) else null
         val failures = syncJobQueryRepository.findFailuresByJobId(job.id).toMutableList()
 
         job.status = CharacterSyncJobStatus.RUNNING
@@ -262,13 +256,11 @@ class CharacterSyncJobService(
             ),
         )
 
-        if (job.syncMode == CharacterSyncMode.DEEP) {
-            runDeepJob(job, cookies)
+        if (deepCookies != null) {
+            runDeepJob(job, deepCookies)
             return
         }
-        mutationFence.execute(accountId) {
-            runFencedJob(jobId, job, account, cookies, failures)
-        }
+        runDetailJob(job, failures)
         if (job.status == CharacterSyncJobStatus.STOPPED) return
         verifyObservedIdentities(job, failures)
         if (job.status == CharacterSyncJobStatus.STOPPED) return
@@ -368,104 +360,105 @@ class CharacterSyncJobService(
 
     private fun stopDeepJobIfRequested(job: CharacterSyncJobEntity): Boolean {
         if (syncJobQueryRepository.findById(job.id)?.stopRequested != true) return false
+        stopJob(job, emptyList())
+        return true
+    }
+
+    private fun stopJob(job: CharacterSyncJobEntity, failures: List<CharacterSyncFailureEntity>) {
         job.stopRequested = true
         job.status = CharacterSyncJobStatus.STOPPED
         job.finishedAt = timeProvider.now()
         saveProgress(job)
-        eventService.publish(job.toEvent("stopped", null, emptyList()))
+        eventService.publish(job.toEvent("stopped", null, failures.toFailedCharacterIds()))
         eventService.complete(job.id)
-        return true
     }
 
-    private fun runFencedJob(
-        jobId: Long,
+    private fun runDetailJob(
         job: CharacterSyncJobEntity,
-        account: HofAccountEntity,
-        cookies: Map<String, String>,
         failures: MutableList<CharacterSyncFailureEntity>,
     ) {
-        val accountId = account.id
-        // AccountHofGateway가 요청 시작 시각 watermark 아래에서 이 roster를 이미 반영한다.
-        // 같은 fence 안에서 roster 채택과 상세 저장을 끝내 identity 명령 결과를 오래된 job이 되돌리지 않게 한다.
-        val homeResponse = gateway.execute(account.id, requestFactory.home(), cookies)
-        val roster = rosterParser.parse(homeResponse.body)
-        val existingCharacters = characterService.findAll(accountId)
-        if (roster.isEmpty() && existingCharacters.isNotEmpty()) {
-            error("HOF 홈에서 캐릭터 명단을 확인하지 못했습니다.")
-        }
-        job.rosterCount = roster.size
-        saveProgress(job)
-        eventService.publish(
-            job.toEvent(
-                eventType = "rosterParsed",
-                character = null,
-                failedCharacterIds = failures.toFailedCharacterIds(),
-            ),
-        )
+        val accountId = job.account.id
+        val targets = observeDetailTargets(job)
+        eventService.publish(job.toEvent("rosterParsed", null, failures.toFailedCharacterIds()))
 
-        roster.withIndex()
-            .drop(job.lastCompletedRosterIndex + 1)
-            .forEach { (rosterIndex, rosterCharacter) ->
-            job.currentHofCharacterId = rosterCharacter.id
-            saveProgress(job)
-            val character = runCatching {
-                snapshotSynchronizer.synchronize(
-                    account = account,
-                    cookies = cookies,
-                    rosterCharacter = rosterCharacter,
-                    force = true,
-                )
-            }.getOrElse {
-                log.warn(
-                    "Character sync job detail failed accountId={} jobId={} characterId={} error={}",
-                    accountId,
-                    jobId,
-                    rosterCharacter.id,
-                    it.message,
-                )
-                appendFailure(job, failures, rosterCharacter.id)
-                characterService.findAll(accountId)
-                    .singleOrNull { saved -> saved.hofCharacterId == rosterCharacter.id }
-                    .also { savedCharacter ->
-                        eventService.publish(
-                            job.toEvent(
-                                eventType = "characterFailed",
-                            character = savedCharacter,
-                            failedCharacterIds = failures.toFailedCharacterIds(),
-                        ),
-                    )
-                }
-            }
-
-            if (rosterCharacter.id !in failures.toFailedCharacterIds()) {
-                job.syncedCount += 1
-                eventService.publish(
-                    job.toEvent(
-                        eventType = "characterSynced",
-                        character = character,
-                        failedCharacterIds = failures.toFailedCharacterIds(),
-                    ),
-                )
-            }
-            job.lastCompletedRosterIndex = rosterIndex
-            job.currentHofCharacterId = null
-            saveProgress(job)
-
-            val control = syncJobQueryRepository.findById(job.id)
-            if (control?.stopRequested == true) {
-                job.stopRequested = true
-                job.status = CharacterSyncJobStatus.STOPPED
-                job.finishedAt = timeProvider.now()
+        for ((index, target) in targets.withIndex().drop(job.lastCompletedRosterIndex + 1)) {
+            val shouldContinue = mutationFence.execute(accountId) {
+                job.currentHofCharacterId = target.hofCharacterId
                 saveProgress(job)
-                eventService.publish(
-                    job.toEvent("stopped", character = null, failedCharacterIds = failures.toFailedCharacterIds()),
-                )
-                eventService.complete(job.id)
+                if (!job.stopRequested) {
+                    syncDetailTarget(job, target, failures)
+                    job.lastCompletedRosterIndex = index
+                }
+                job.currentHofCharacterId = null
+                saveProgress(job)
+                !job.stopRequested
+            }
+            if (!shouldContinue) {
+                stopJob(job, failures)
                 return
             }
         }
-
+        if (job.stopRequested) stopJob(job, failures)
     }
+
+    private fun observeDetailTargets(job: CharacterSyncJobEntity): List<DetailSyncTarget> =
+        mutationFence.execute(job.account.id) {
+            val accountId = job.account.id
+            // 이어하기에서도 홈을 관측하고 체크포인트는 최초 명단의 순서에 적용한다.
+            val homeResponse = gateway.execute(accountId, requestFactory.home(), loadCookies(accountId))
+            val roster = rosterParser.parse(homeResponse.body)
+            val saved = characterService.findAll(accountId).associateBy { it.hofCharacterId }
+            check(roster.isNotEmpty() || saved.isEmpty()) { "HOF 홈에서 캐릭터 명단을 확인하지 못했습니다." }
+            job.detailSyncTargets?.let { targets ->
+                return@execute mapper.readValue(targets, object : TypeReference<List<DetailSyncTarget>>() {})
+            }
+            // 이전 버전의 작업은 처음 이어갈 때 기존 숫자 체크포인트를 새로 확보한 명단에 적용한다.
+            val targets = roster.map { DetailSyncTarget(saved[it.id]?.id, it.id) }
+            job.detailSyncTargets = mapper.writeValueAsString(targets)
+            job.rosterCount = targets.size
+            saveProgress(job)
+            targets
+        }
+
+    private fun syncDetailTarget(
+        job: CharacterSyncJobEntity,
+        target: DetailSyncTarget,
+        failures: MutableList<CharacterSyncFailureEntity>,
+    ) {
+        val accountId = job.account.id
+        val character = try {
+            snapshotSynchronizer.synchronizeObserved(
+                accountId = accountId,
+                characterId = target.characterId,
+                expectedHofCharacterId = target.hofCharacterId,
+            )
+        } catch (error: Exception) {
+            log.warn(
+                "Character sync job detail failed accountId={} jobId={} characterId={} error={}",
+                accountId,
+                job.id,
+                target.hofCharacterId,
+                error.message,
+            )
+            appendFailure(job, failures, target.hofCharacterId)
+            val savedCharacter = characterService.findAll(accountId)
+                .singleOrNull { saved -> saved.id == target.characterId && saved.hofCharacterId == target.hofCharacterId }
+            eventService.publish(job.toEvent("characterFailed", savedCharacter, failures.toFailedCharacterIds()))
+            return
+        }
+
+        if (failures.none { it.hofCharacterId == target.hofCharacterId }) {
+            job.syncedCount += 1
+            eventService.publish(job.toEvent("characterSynced", character, failures.toFailedCharacterIds()))
+        }
+    }
+
+    private fun loadCookies(accountId: Long): Map<String, String> =
+        cookieQueryRepository.findValueMapByAccountId(accountId).ifEmpty {
+            throw ApiException(ErrorCode.HOF_SESSION_EXPIRED, "저장된 HOF 로그인 쿠키가 없습니다.")
+        }
+
+    private data class DetailSyncTarget(val characterId: Long?, val hofCharacterId: String)
 
     private fun appendFailure(
         job: CharacterSyncJobEntity,

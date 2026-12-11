@@ -20,6 +20,7 @@ import app.spammy.hof.external.parser.CharacterPageParseResult
 import app.spammy.hof.external.parser.CharacterPageSection
 import app.spammy.hof.external.parser.CharacterSectionParseResult
 import app.spammy.hof.town.common.service.AccountHofMutationFence
+import java.net.URI
 import java.time.Duration
 import java.time.Instant
 import org.springframework.stereotype.Service
@@ -88,6 +89,32 @@ class CharacterSnapshotSynchronizer(
             ?: error("캐릭터를 찾지 못했습니다: $hofCharacterId")
         snapshotWriter.writeEquipmentCandidateSubset(character, observed, typeCodes, timeProvider.now())
         characterService.findDetail(accountId, hofCharacterId)
+    }
+
+    /** 호출자가 보유한 계정 fence 안에서 명단의 안정 기록과 현재 HOF ID를 확인한다. */
+    internal fun synchronizeObserved(
+        accountId: Long,
+        characterId: Long?,
+        expectedHofCharacterId: String,
+    ): CharacterResponse {
+        fun currentTarget() = checkNotNull(
+            characterId?.let { characterQueryRepository.findByAccountIdAndId(accountId, it) }
+                ?.takeIf { it.hofCharacterId == expectedHofCharacterId && it.lifecycle == CharacterLifecycle.ACTIVE },
+        ) { "동기화 대상 캐릭터가 변경되었습니다: $expectedHofCharacterId" }
+
+        currentTarget()
+        val cookies = cookieQueryRepository.findValueMapByAccountId(accountId)
+        check(cookies.isNotEmpty()) { "저장된 HOF 로그인 쿠키가 없습니다." }
+        val response = gateway.execute(accountId, requestFactory.characterPage(expectedHofCharacterId), cookies)
+        // 원본 응답이 홈으로 이동하면 gateway의 명단 관측도 같은 잠금 안에서 실행된다.
+        val character = currentTarget()
+        val observedIds = URI(response.finalUrl).rawQuery.orEmpty().split('&')
+            .filter { it.substringBefore('=') == "char" }
+            .map { it.substringAfter('=', "") }
+        check(observedIds == listOf(expectedHofCharacterId)) { "요청한 캐릭터의 상세 응답을 확인하지 못했습니다." }
+        val parsed = detailParser.parsePage(expectedHofCharacterId, response.body)
+        snapshotWriter.write(character, parsed, timeProvider.now(), NORMAL_SECTIONS)
+        return currentResponse(accountId, expectedHofCharacterId)
     }
 
     fun synchronize(

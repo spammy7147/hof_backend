@@ -24,7 +24,6 @@ import kotlin.concurrent.withLock
 class SessionPatternLoadTracker(
     private val detailParser: CharacterDetailParser = CharacterDetailParser(),
 ) {
-    private val locks = Array(LOCK_STRIPE_COUNT) { ReentrantLock(true) }
     private val states = ConcurrentHashMap<Long, AccountState>()
 
     /** 모든 캐릭터 변경 경로와 응답 유실에서 기존 슬롯의 재사용 근거를 제출 전에 폐기한다. */
@@ -35,8 +34,9 @@ class SessionPatternLoadTracker(
             .firstOrNull { field -> field.size == 2 && field[0] == "char" }
             ?.get(1)?.let { URLDecoder.decode(it, StandardCharsets.UTF_8) }
             ?.takeIf(String::isNotBlank) ?: return
-        locks[Math.floorMod(accountId.hashCode(), locks.size)].withLock {
-            states[accountId]?.loadedSlots?.remove(characterId)
+        val state = states.computeIfAbsent(accountId) { AccountState() }
+        state.lock.withLock {
+            state.loadedSlots.remove(characterId)
         }
     }
 
@@ -47,13 +47,16 @@ class SessionPatternLoadTracker(
         accountId: Long,
         cookies: Map<String, String>,
         operation: (SessionState) -> T,
-    ): T = locks[Math.floorMod(accountId.hashCode(), locks.size)].withLock {
-        val fingerprint = fingerprint(cookies)
-        val accountState = states.compute(accountId) { _, current ->
-            current?.takeIf { state -> state.fingerprint == fingerprint }
-                ?: AccountState(fingerprint = fingerprint, loadedSlots = mutableMapOf())
-        }!!
-        operation(SessionState(accountState.loadedSlots, detailParser))
+    ): T {
+        val state = states.computeIfAbsent(accountId) { AccountState() }
+        return state.lock.withLock {
+            val fingerprint = fingerprint(cookies)
+            if (state.fingerprint != fingerprint) {
+                state.fingerprint = fingerprint
+                state.loadedSlots = mutableMapOf()
+            }
+            operation(SessionState(state.loadedSlots, detailParser))
+        }
     }
 
     class SessionState internal constructor(
@@ -86,12 +89,9 @@ class SessionPatternLoadTracker(
         )
     }
 
-    private data class AccountState(
-        val fingerprint: String,
-        val loadedSlots: MutableMap<String, Int>,
-    )
-
-    private companion object {
-        const val LOCK_STRIPE_COUNT = 64
+    private class AccountState {
+        val lock = ReentrantLock(true)
+        var fingerprint: String? = null
+        var loadedSlots = mutableMapOf<String, Int>()
     }
 }
